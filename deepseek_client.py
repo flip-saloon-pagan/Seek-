@@ -1,7 +1,10 @@
 """
 DeepSeek Web API Stealth Client (Unofficial)
 - Uses curl_cffi with Chrome TLS/HTTP2 impersonation to avoid Cloudflare/WAF challenges
-- Supports USER_TOKEN (raw or localStorage JSON) + COOKIES (header string or Cookie-Editor JSON)
+- Ultra-flexible credential parsers:
+    * USER_TOKEN: raw token, Bearer token, {"value":"..."} JSON, OR full localStorage export JSON
+    * COOKIES: header string, Cookie-Editor JSON array, OR {"url":"...","cookies":[...]} wrapper JSON
+- Auto-extracts real browser device_id ("deepseek-device-id:chat") when present in localStorage JSON
 - Dual-engine DeepSeekHashV1 PoW solver: native WASM (wasmtime) + pure-Python Keccak-f[1600] fallback
 - Full SSE streaming parser (Thinking/R1 + Response + Web Search citations + Stop Stream + File Upload)
 """
@@ -32,53 +35,135 @@ WASM_CACHE_PATH = Path("/tmp/sha3_wasm_bg.wasm")
 IMPERSONATE_PROFILES = ("chrome131", "chrome124", "chrome120", "chrome")
 
 # ---------------------------------------------------------------------------
-# Credential Parsers (Flexible ENV inputs)
+# Credential Parsers (Supports ALL browser export formats)
 # ---------------------------------------------------------------------------
 
 
+def extract_device_id(raw_token_input: str) -> Optional[str]:
+    """Extracts 'deepseek-device-id:chat' if user pasted a full localStorage JSON export."""
+    raw = (raw_token_input or "").strip()
+    if not raw or "deepseek-device-id" not in raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            ls = parsed.get("localStorage") if isinstance(parsed.get("localStorage"), dict) else parsed
+            did = ls.get("deepseek-device-id:chat") or ls.get("device_id")
+            if isinstance(did, str) and len(did) >= 8:
+                return did.strip()
+    except Exception:
+        pass
+    m = re.search(r'"deepseek-device-id:chat"\s*:\s*"([^"]+)"', raw)
+    return m.group(1).strip() if m else None
+
+
 def parse_user_token(raw: str) -> str:
-    """Accepts raw Bearer token OR localStorage.getItem('userToken') JSON string."""
+    """
+    Extracts the real DeepSeek Bearer token from ANY of these formats:
+      1. Raw token string:                  "abc123..."
+      2. With Bearer prefix:                "Bearer abc123..."
+      3. localStorage item JSON:            {"value":"abc123...","__version":"0"}
+      4. Full localStorage dump JSON:       {"origin":"...","localStorage":{"userToken":"{\\"value\\":\\"abc123...\\"}"}}
+      5. Truncated localStorage dump text:  regex fallback for "userToken"
+    """
     raw = (raw or "").strip()
     if not raw:
         return ""
     if raw.lower().startswith("bearer "):
         raw = raw[7:].strip()
+
+    # Handle JSON objects (including full localStorage exports)
     if raw.startswith("{"):
         try:
             parsed = json.loads(raw)
-            if isinstance(parsed, dict) and parsed.get("value"):
-                return str(parsed["value"]).strip()
-        except Exception:
-            pass
-    # Handle double-encoded JSON string
+            if isinstance(parsed, dict):
+                # Format 4: Full localStorage dump {"origin": ..., "localStorage": {...}}
+                if isinstance(parsed.get("localStorage"), dict):
+                    ls = parsed["localStorage"]
+                    for key in ("userToken", "user_token", "token", "authToken"):
+                        if ls.get(key):
+                            return parse_user_token(str(ls[key]))
+                    # Full localStorage dump pasted, but userToken key is missing!
+                    return ""
+                # Format 3: {"value": "...", "__version": "0"} or {"userToken": "..."}
+                for key in ("userToken", "user_token", "value", "token"):
+                    val = parsed.get(key)
+                    if val is not None:
+                        if isinstance(val, dict):
+                            return parse_user_token(json.dumps(val))
+                        return parse_user_token(str(val))
+                return ""
+        except json.JSONDecodeError:
+            # Truncated JSON fallback: try regex extraction of userToken
+            m = re.search(r'"userToken"\s*:\s*"((?:\\.|[^"\\])+)"', raw)
+            if m:
+                try:
+                    inner = json.loads(f'"{m.group(1)}"')
+                    return parse_user_token(inner)
+                except Exception:
+                    pass
+            m_val = re.search(r'"value"\s*:\s*"([A-Za-z0-9+/=._-]{16,})"', raw)
+            if m_val:
+                return m_val.group(1).strip()
+            return ""
+
+    # Handle quoted JSON string e.g. "\"{\\\"value\\\":\\\"...\\\"}\""
     if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
         try:
             unwrapped = json.loads(raw)
-            if isinstance(unwrapped, str):
+            if isinstance(unwrapped, str) and unwrapped != raw:
                 return parse_user_token(unwrapped)
         except Exception:
             raw = raw.strip("\"'")
+
+    # Reject accidental full JSON blobs or whitespace-filled junk
+    if raw.startswith("{") or raw.startswith("[") or len(raw) > 2048:
+        return ""
     return raw
 
 
 def parse_cookies(raw: str) -> Dict[str, str]:
-    """Accepts Cookie header string ('a=1; b=2') OR Cookie-Editor / EditThisCookie JSON array."""
+    """
+    Extracts cookies from ANY of these formats:
+      1. Standard Cookie header string:     "ds_session_id=abc; aws-waf-token=xyz"
+      2. Cookie-Editor JSON array:          [{"name":"ds_session_id","value":"abc"}, ...]
+      3. Wrapped Cookie export object:      {"url":"https://chat.deepseek.com","cookies":[{...}, ...]}
+      4. Flat JSON key-value dict:          {"ds_session_id":"abc", "aws-waf-token":"xyz"}
+    """
     raw = (raw or "").strip()
     if not raw:
         return {}
+
     if raw.startswith("[") or raw.startswith("{"):
         try:
             data = json.loads(raw)
+            # Format 3: {"url": "...", "cookies": [...]}
+            if isinstance(data, dict) and isinstance(data.get("cookies"), list):
+                data = data["cookies"]
+
             if isinstance(data, list):
                 out: Dict[str, str] = {}
-                for item in data:
-                    if isinstance(item, dict) and item.get("name"):
-                        out[str(item["name"])] = str(item.get("value", ""))
+                # Sort so hostOnly=True (exact chat.deepseek.com) overrides wildcard domain cookies
+                sorted_items = sorted(
+                    [x for x in data if isinstance(x, dict) and x.get("name")],
+                    key=lambda x: (1 if x.get("hostOnly") else 0),
+                )
+                for item in sorted_items:
+                    name = str(item["name"]).strip()
+                    val = str(item.get("value", "")).strip()
+                    if name:
+                        out[name] = val
                 return out
+
             if isinstance(data, dict):
-                return {str(k): str(v) for k, v in data.items()}
+                return {
+                    str(k).strip(): str(v).strip()
+                    for k, v in data.items()
+                    if not isinstance(v, (dict, list)) and str(k).lower() not in ("url", "origin", "exportedat")
+                }
         except Exception:
             pass
+
     out = {}
     for part in raw.split(";"):
         part = part.strip()
@@ -198,7 +283,6 @@ class DeepSeekPoWSolver:
                 return self._wasm_bytes
 
             urls_to_try = [os.getenv("DEEPSEEK_WASM_URL", "").strip() or DEFAULT_WASM_URL]
-            # Auto-discover latest wasm URL from chat.deepseek.com if default fails
             for url in urls_to_try:
                 try:
                     resp = await session.get(url, timeout=20)
@@ -210,7 +294,6 @@ class DeepSeekPoWSolver:
                 except Exception as exc:
                     logger.warning("Failed fetching WASM from %s: %s", url, exc)
 
-            # Fallback discovery: inspect homepage HTML for updated sha3_wasm_bg.*.wasm
             try:
                 home = await session.get(DEEPSEEK_ORIGIN, timeout=15)
                 match = re.search(r"https://fe-static\.deepseek\.com/[^\s\"']+sha3_wasm_bg[^\"']+\.wasm", home.text)
@@ -315,13 +398,25 @@ class DeepSeekClient:
     def __init__(self, user_token: str, cookies_raw: str) -> None:
         self.user_token: str = parse_user_token(user_token)
         self.cookies: Dict[str, str] = parse_cookies(cookies_raw)
-        self.device_id: str = str(uuid.uuid4())
+        self.device_id: str = extract_device_id(user_token) or str(uuid.uuid4())
         self.pow_solver = DeepSeekPoWSolver()
         self._session: Optional[AsyncSession] = None
         self._impersonate: str = IMPERSONATE_PROFILES[0]
         self._req_count: int = 0
         self._last_pow_ms: int = 0
         self._last_pow_engine: str = "uninitialized"
+
+    def credential_diagnostics(self) -> Dict[str, Any]:
+        tok = self.user_token
+        return {
+            "token_ok": bool(tok),
+            "token_len": len(tok),
+            "token_preview": f"{tok[:6]}...{tok[-4:]}" if len(tok) > 12 else ("(missing)" if not tok else "***"),
+            "cookies_count": len(self.cookies),
+            "has_ds_session": "ds_session_id" in self.cookies,
+            "has_waf_token": "aws-waf-token" in self.cookies or "cf_clearance" in self.cookies,
+            "device_id": self.device_id[:13] + "...",
+        }
 
     async def _get_session(self) -> AsyncSession:
         if self._session is not None:
@@ -346,11 +441,21 @@ class DeepSeekClient:
                 pass
             self._session = None
 
-    def update_token(self, new_token: str) -> None:
-        self.user_token = parse_user_token(new_token)
+    def update_token(self, new_token: str) -> bool:
+        did = extract_device_id(new_token)
+        if did:
+            self.device_id = did
+        parsed = parse_user_token(new_token)
+        if parsed:
+            self.user_token = parsed
+            return True
+        return False
 
-    def update_cookies(self, new_cookies: str) -> None:
-        self.cookies = parse_cookies(new_cookies)
+    def update_cookies(self, new_cookies: str) -> int:
+        parsed = parse_cookies(new_cookies)
+        if parsed:
+            self.cookies = parsed
+        return len(parsed)
 
     def _cookie_header(self) -> str:
         return "; ".join(f"{k}={v}" for k, v in self.cookies.items() if k and v is not None)
@@ -389,7 +494,7 @@ class DeepSeekClient:
         if status_code in (401, 403):
             if "cloudflare" in text.lower() or "just a moment" in text.lower() or "waf" in text.lower():
                 raise DeepSeekError(
-                    "Cloudflare/WAF challenge triggered. Refresh COOKIES (include cf_clearance / aws-waf-token).",
+                    "Cloudflare/WAF challenge triggered. Refresh COOKIES (include aws-waf-token / cf_clearance).",
                     code=status_code,
                     auth_expired=True,
                 )
@@ -416,6 +521,13 @@ class DeepSeekClient:
         extra_headers: Optional[Dict[str, str]] = None,
         retries: int = 2,
     ) -> Dict[str, Any]:
+        if not self.user_token:
+            raise DeepSeekError(
+                "USER_TOKEN missing or could not be extracted! "
+                "Paste ONLY the userToken value (from localStorage.getItem('userToken')) into USER_TOKEN.",
+                code=40003,
+                auth_expired=True,
+            )
         session = await self._get_session()
         url = f"{DEEPSEEK_API_BASE}{path}"
         headers = self._base_headers({"Content-Type": "application/json", **(extra_headers or {})})
@@ -450,6 +562,13 @@ class DeepSeekClient:
 
     async def verify_auth(self) -> Dict[str, Any]:
         """Verify USER_TOKEN + COOKIES via /api/v0/users/current."""
+        if not self.user_token:
+            raise DeepSeekError(
+                "USER_TOKEN is empty or 'userToken' key was missing from the pasted localStorage JSON. "
+                "Copy ONLY JSON.parse(localStorage.getItem('userToken')).value!",
+                code=40003,
+                auth_expired=True,
+            )
         session = await self._get_session()
         resp = await session.get(
             f"{DEEPSEEK_API_BASE}/users/current",
@@ -470,6 +589,7 @@ class DeepSeekClient:
             "pow_engine": self._last_pow_engine,
             "last_pow_ms": self._last_pow_ms,
             "requests_served": self._req_count,
+            "diag": self.credential_diagnostics(),
         }
 
     async def create_session(self) -> str:
@@ -532,7 +652,6 @@ class DeepSeekClient:
                 "x-file-size": str(len(file_bytes)),
             }
         )
-        # curl_cffi multipart upload
         from curl_cffi import CurlMime
 
         mp = CurlMime()
@@ -550,7 +669,6 @@ class DeepSeekClient:
         if not file_id:
             raise DeepSeekError(f"File upload failed: {data.get('msg', data)}")
 
-        # Poll file parsing status up to 25 seconds
         for _ in range(15):
             status_resp = await session.get(
                 f"{DEEPSEEK_API_BASE}/file/fetch_files",
@@ -582,7 +700,12 @@ class DeepSeekClient:
     ) -> AsyncGenerator[StreamDelta, None]:
         """Streams DeepSeek completion tokens via SSE with full THINK/RESPONSE/SEARCH parsing."""
         if not self.user_token:
-            raise DeepSeekError("USER_TOKEN is empty. Set USER_TOKEN in Render ENV or /settoken.", auth_expired=True)
+            raise DeepSeekError(
+                "USER_TOKEN is empty or 'userToken' was not found in the JSON you pasted. "
+                "Set USER_TOKEN to the exact value of localStorage.getItem('userToken').",
+                code=40003,
+                auth_expired=True,
+            )
 
         target_path = "/api/v0/chat/completion"
         pow_header = await self._build_pow_header(target_path)
@@ -656,12 +779,10 @@ class DeepSeekClient:
                     except json.JSONDecodeError:
                         continue
 
-                    # Track response message_id for multi-turn parent chaining
                     if "response_message_id" in evt:
                         current_msg_id = evt["response_message_id"]
                         yield StreamDelta(kind="meta", message_id=current_msg_id)
 
-                    # Extract updates across both single-op and BATCH SSE formats
                     ops = self._extract_ops(evt)
                     for path_str, op_str, val in ops:
                         if path_str == "response" and isinstance(val, dict):
@@ -713,11 +834,9 @@ class DeepSeekClient:
                             return
 
                         elif path_str == "" and isinstance(val, str):
-                            # Bare delta shorthand: {"v": "token"}
                             kind = "thinking" if active_fragment_type == "THINK" else "content"
                             yield StreamDelta(kind=kind, text=val)
 
-                    # Legacy OpenAI-like choices fallback
                     if "choices" in evt and isinstance(evt["choices"], list):
                         for ch in evt["choices"]:
                             delta = ch.get("delta") or {}

@@ -3,7 +3,7 @@ Advanced Telegram Bot Handlers for DeepSeek Web API
 - Strict owner-only access control via TG_ID (single or comma-separated IDs)
 - Live rate-limited streaming with collapsible R1 thinking blocks & clickable search citations
 - Interactive inline control panel, multi-session switching, stop generation, regenerate, export .md
-- Native file/photo upload to DeepSeek + hot credential refresh (/settoken, /setcookies)
+- Native file/photo upload to DeepSeek + hot credential refresh (/settoken, /setcookies + .json upload)
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ class ChatThread:
     session_id: str
     title: str = "New Chat"
     parent_message_id: Optional[int] = None
-    history: List[Tuple[str, str]] = field(default_factory=list)  # (role, text)
+    history: List[Tuple[str, str]] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
 
 
@@ -82,7 +82,6 @@ def md_to_tg_html(text: str) -> str:
         placeholders.append(html_snippet)
         return f"\x00PH{idx}\x00"
 
-    # 1. Extract fenced code blocks ```lang\n...\n```
     def _code_block(match: re.Match) -> str:
         lang = re.sub(r"[^a-zA-Z0-9_+-]", "", (match.group(1) or "").strip())
         code = html.escape(match.group(2).strip("\n"))
@@ -92,36 +91,22 @@ def md_to_tg_html(text: str) -> str:
 
     text = re.sub(r"```([^\n`]*)\n(.*?)```", _code_block, text, flags=re.DOTALL)
 
-    # 2. Extract inline code `...`
     def _inline_code(match: re.Match) -> str:
         return _stash(f"<code>{html.escape(match.group(1))}</code>")
 
     text = re.sub(r"`([^`\n]+)`", _inline_code, text)
-
-    # 3. Escape remaining HTML characters
     text = html.escape(text)
-
-    # 4. Markdown links [text](https://...)
     text = re.sub(
         r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
         lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>',
         text,
     )
-
-    # 5. Headings -> Bold lines
     text = re.sub(r"^#{1,6}\s+(.+)$", r"<b>\1</b>", text, flags=re.MULTILINE)
-
-    # 6. Bold **text** and __text__
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
     text = re.sub(r"__(.+?)__", r"<b>\1</b>", text, flags=re.DOTALL)
-
-    # 7. Strikethrough ~~text~~
     text = re.sub(r"~~(.+?)~~", r"<s>\1</s>", text)
-
-    # 8. Italic *text* (avoid matching bullet lists)
     text = re.sub(r"(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)", r"<i>\1</i>", text)
 
-    # 9. Restore stashed code blocks
     for idx, snippet in enumerate(placeholders):
         text = text.replace(f"\x00PH{idx}\x00", snippet)
 
@@ -256,9 +241,9 @@ class DeepSeekBotController:
             "/sessions — Switch between active chat threads\n"
             "/stop — Cancel ongoing generation\n"
             "/export — Download current chat as Markdown (.md)\n"
-            "/status — Verify DeepSeek Auth, PoW speed & Cron health\n"
-            "/settoken <code>&lt;token&gt;</code> — Hot-update USER_TOKEN\n"
-            "/setcookies <code>&lt;cookies&gt;</code> — Hot-update COOKIES"
+            "/status — Verify DeepSeek Auth, Token/Cookie diagnostics & Cron\n"
+            "/settoken <code>&lt;token&gt;</code> — Hot-update USER_TOKEN (or send .json file with caption /settoken)\n"
+            "/setcookies <code>&lt;cookies&gt;</code> — Hot-update COOKIES (or send .json file with caption /setcookies)"
         )
         await update.message.reply_text(help_text, parse_mode=ParseMode.HTML)
 
@@ -280,7 +265,6 @@ class DeepSeekBotController:
             sid = await self.ds.create_session()
             idx = len(state.threads) + 1
             state.threads.append(ChatThread(session_id=sid, title=f"Chat #{idx}"))
-            # Keep max 10 recent sessions in memory
             if len(state.threads) > 10:
                 old = state.threads.pop(0)
                 asyncio.create_task(self.ds.delete_session(old.session_id))
@@ -297,14 +281,20 @@ class DeepSeekBotController:
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
         state.thinking_enabled = not state.thinking_enabled
-        await update.message.reply_text(f"🧠 DeepThink (R1) is now <b>{'ON' if state.thinking_enabled else 'OFF'}</b>", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(
+            f"🧠 DeepThink (R1) is now <b>{'ON' if state.thinking_enabled else 'OFF'}</b>",
+            parse_mode=ParseMode.HTML,
+        )
 
     async def cmd_search(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
         state.search_enabled = not state.search_enabled
-        await update.message.reply_text(f"🌐 Web Search is now <b>{'ON' if state.search_enabled else 'OFF'}</b>", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(
+            f"🌐 Web Search is now <b>{'ON' if state.search_enabled else 'OFF'}</b>",
+            parse_mode=ParseMode.HTML,
+        )
 
     async def cmd_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
@@ -365,6 +355,13 @@ class DeepSeekBotController:
         await msg.edit_text(text, parse_mode=ParseMode.HTML)
 
     async def _build_status_text(self) -> str:
+        diag = self.ds.credential_diagnostics()
+        diag_lines = (
+            f"🔑 <b>Token:</b> <code>{html.escape(diag['token_preview'])}</code> ({diag['token_len']} chars)\n"
+            f"🍪 <b>Cookies:</b> {diag['cookies_count']} loaded "
+            f"(ds_session: {'✅' if diag['has_ds_session'] else '❌'}, waf: {'✅' if diag['has_waf_token'] else '⚠️'})\n"
+            f"📱 <b>Device ID:</b> <code>{html.escape(diag['device_id'])}</code>"
+        )
         cron_line = ""
         if self.stats_provider:
             st = self.stats_provider()
@@ -379,14 +376,16 @@ class DeepSeekBotController:
                 f"👤 <b>Account:</b> <code>{html.escape(str(info['email']))}</code>\n"
                 f"🛡 <b>TLS Profile:</b> <code>{info['impersonate']}</code>\n"
                 f"⚡ <b>PoW Engine:</b> <code>{info['pow_engine']}</code> ({info['last_pow_ms']}ms)\n"
-                f"📊 <b>Requests:</b> {info['requests_served']}"
+                f"📊 <b>Requests:</b> {info['requests_served']}\n"
+                f"{diag_lines}"
                 f"{cron_line}"
             )
         except Exception as exc:
             return (
                 "🔴 <b>DeepSeek Connection: ISSUE</b>\n"
-                f"⚠️ <code>{html.escape(str(exc))}</code>\n"
-                "👉 Use <code>/settoken</code> or <code>/setcookies</code> to refresh."
+                f"⚠️ <code>{html.escape(str(exc))}</code>\n\n"
+                f"{diag_lines}\n"
+                "👉 Use <code>/settoken</code> or <code>/setcookies</code> (or send a .json file with that caption)."
                 f"{cron_line}"
             )
 
@@ -395,18 +394,29 @@ class DeepSeekBotController:
             return await self._reject_unauthorized(update)
         raw = " ".join(context.args).strip()
         if not raw:
-            await update.message.reply_text("Usage: <code>/settoken YOUR_USER_TOKEN</code>", parse_mode=ParseMode.HTML)
+            await update.message.reply_text(
+                "Usage: <code>/settoken YOUR_USER_TOKEN</code>\n"
+                "Or upload a <code>localStorage.json</code> file with caption <code>/settoken</code>.",
+                parse_mode=ParseMode.HTML,
+            )
             return
-        self.ds.update_token(raw)
-        # Delete user's message containing sensitive token if possible
+        ok = self.ds.update_token(raw)
         try:
             await update.message.delete()
         except Exception:
             pass
+        if not ok:
+            await context.bot.send_message(
+                update.effective_chat.id,
+                "❌ Could not extract <code>userToken</code> from that input. "
+                "Paste the exact output of <code>JSON.parse(localStorage.getItem('userToken')).value</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
         status = await self._build_status_text()
         await context.bot.send_message(
             update.effective_chat.id,
-            f"✅ <b>USER_TOKEN updated in memory</b> (remember to update Render ENV for restarts).\n\n{status}",
+            f"✅ <b>USER_TOKEN updated in memory</b> (update Render ENV to persist across restarts).\n\n{status}",
             parse_mode=ParseMode.HTML,
         )
 
@@ -415,17 +425,24 @@ class DeepSeekBotController:
             return await self._reject_unauthorized(update)
         raw = " ".join(context.args).strip()
         if not raw:
-            await update.message.reply_text("Usage: <code>/setcookies k1=v1; k2=v2</code> (or Cookie-Editor JSON)", parse_mode=ParseMode.HTML)
+            await update.message.reply_text(
+                "Usage: <code>/setcookies k1=v1; k2=v2</code>\n"
+                "Or upload a <code>cookies.json</code> file with caption <code>/setcookies</code>.",
+                parse_mode=ParseMode.HTML,
+            )
             return
-        self.ds.update_cookies(raw)
+        count = self.ds.update_cookies(raw)
         try:
             await update.message.delete()
         except Exception:
             pass
+        if count == 0:
+            await context.bot.send_message(update.effective_chat.id, "❌ No valid cookies parsed from that input.")
+            return
         status = await self._build_status_text()
         await context.bot.send_message(
             update.effective_chat.id,
-            f"✅ <b>COOKIES updated in memory</b> ({len(self.ds.cookies)} cookies loaded; update Render ENV for restarts).\n\n{status}",
+            f"✅ <b>COOKIES updated in memory</b> ({count} cookies loaded; update Render ENV for restarts).\n\n{status}",
             parse_mode=ParseMode.HTML,
         )
 
@@ -503,7 +520,7 @@ class DeepSeekBotController:
                 return
             await self._run_generation(update.effective_chat.id, context, state, state.last_prompt, state.last_file_ids)
 
-    # ---- Messages (Text, Photos, Documents) ----
+    # ---- Messages (Text, Photos, Documents, JSON credential files) ----
 
     async def on_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
@@ -512,15 +529,41 @@ class DeepSeekBotController:
         if not msg:
             return
 
+        caption = (msg.caption or "").strip()
+        # Handle .json credential upload with /settoken or /setcookies caption
+        if msg.document and caption.lower().startswith(("/settoken", "/setcookies")):
+            tg_file = await context.bot.get_file(msg.document.file_id)
+            raw_text = bytes(await tg_file.download_as_bytearray()).decode("utf-8", errors="ignore")
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            if caption.lower().startswith("/settoken"):
+                ok = self.ds.update_token(raw_text)
+                if not ok:
+                    await context.bot.send_message(
+                        update.effective_chat.id,
+                        "❌ That file did not contain a <code>userToken</code> key! "
+                        "Make sure you exported <code>userToken</code> from localStorage.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    return
+                status = await self._build_status_text()
+                await context.bot.send_message(update.effective_chat.id, f"✅ <b>USER_TOKEN loaded from file!</b>\n\n{status}", parse_mode=ParseMode.HTML)
+            else:
+                cnt = self.ds.update_cookies(raw_text)
+                status = await self._build_status_text()
+                await context.bot.send_message(update.effective_chat.id, f"✅ <b>{cnt} COOKIES loaded from file!</b>\n\n{status}", parse_mode=ParseMode.HTML)
+            return
+
         state = self._get_state(update.effective_user.id)
         if state.generating:
             await msg.reply_text("⏳ Previous response still generating. Tap <b>Stop</b> or send /stop.", parse_mode=ParseMode.HTML)
             return
 
-        prompt = (msg.text or msg.caption or "").strip()
+        prompt = (msg.text or caption).strip()
         ref_file_ids: List[str] = []
 
-        # Handle uploaded Photo or Document
         if msg.document or msg.photo:
             status_msg = await msg.reply_text("📎 Uploading file to DeepSeek...")
             try:
@@ -539,7 +582,6 @@ class DeepSeekBotController:
                     ref_file_ids.append(fid)
                     await status_msg.delete()
                 except Exception as upload_exc:
-                    # Fallback for plain-text/code files if upstream upload is temporarily busy
                     if mime.startswith("text/") or filename.endswith((".py", ".js", ".ts", ".json", ".md", ".txt", ".csv", ".html", ".css")):
                         decoded = file_bytes.decode("utf-8", errors="replace")[:35000]
                         prompt = f"[Attached file: {filename}]\n```\n{decoded}\n```\n\n{prompt or 'Analyze this file.'}"
@@ -621,7 +663,6 @@ class DeepSeekBotController:
                 elif delta.kind == "done" and delta.message_id is not None:
                     thread.parent_message_id = delta.message_id
 
-                # Rate-limited live preview edit
                 now = time.monotonic()
                 if state.live_stream and (now - last_edit) >= STREAM_EDIT_INTERVAL:
                     preview = self._format_live_preview("".join(thinking_buf), "".join(content_buf), len(search_refs))
@@ -656,7 +697,7 @@ class DeepSeekBotController:
         except DeepSeekError as exc:
             err_html = f"❌ <b>DeepSeek Error:</b>\n<code>{html.escape(str(exc))}</code>"
             if exc.auth_expired:
-                err_html += "\n\n💡 Refresh via <code>/settoken</code> or <code>/setcookies</code>."
+                err_html += "\n\n💡 Run <code>/status</code> to see exact token/cookie diagnostics, or refresh via <code>/settoken</code> / <code>/setcookies</code>."
             try:
                 await placeholder.edit_text(err_html, parse_mode=ParseMode.HTML)
             except TelegramError:
@@ -752,7 +793,7 @@ BOT_COMMANDS = [
     BotCommand("sessions", "Switch active chat threads"),
     BotCommand("stop", "Stop current generation"),
     BotCommand("export", "Export current chat as .md"),
-    BotCommand("status", "Check Auth, PoW & Cron status"),
+    BotCommand("status", "Check Auth, Token/Cookie & Cron status"),
     BotCommand("settoken", "Hot-update USER_TOKEN"),
     BotCommand("setcookies", "Hot-update COOKIES"),
     BotCommand("help", "Show all commands"),
