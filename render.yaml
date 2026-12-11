@@ -17,5 +17,7 @@ services:
         sync: false
       - key: COOKIES
         sync: false
+      - key: QWEN_USER_TOKEN
+        sync: false
       - key: QWEN_COOKIES
         sync: false

@@ -38,6 +38,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 TG_ID_RAW = os.getenv("TG_ID", "").strip()
 USER_TOKEN = os.getenv("USER_TOKEN", "").strip()
 COOKIES = os.getenv("COOKIES", "").strip()
+QWEN_USER_TOKEN = os.getenv("QWEN_USER_TOKEN", "").strip()
 QWEN_COOKIES = os.getenv("QWEN_COOKIES", "").strip()
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 USE_POLLING = os.getenv("USE_POLLING", "").strip().lower() in ("1", "true", "yes")
@@ -75,7 +76,7 @@ def get_runtime_stats() -> Dict[str, object]:
 
 
 ds_client = DeepSeekClient(user_token=USER_TOKEN, cookies_raw=COOKIES)
-qwen_client = QwenClient(cookies_raw=QWEN_COOKIES)
+qwen_client = QwenClient(user_token=QWEN_USER_TOKEN, cookies_raw=QWEN_COOKIES)
 controller = DualAIBotController(
     ds_client=ds_client,
     qwen_client=qwen_client,

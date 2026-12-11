@@ -547,6 +547,33 @@ class DualAIBotController:
             parse_mode=ParseMode.HTML,
         )
 
+    async def cmd_setqwentoken(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_allowed(update):
+            return await self._reject_unauthorized(update)
+        raw = " ".join(context.args).strip()
+        if not raw:
+            await update.message.reply_text(
+                "Usage: <code>/setqwentoken QWEN_USER_TOKEN</code>\n"
+                "Ya <code>qwen_storage.json</code> upload karo caption <code>/setqwentoken</code> ke saath!",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        ok = self.qwen.update_token(raw)
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        if not ok:
+            await context.bot.send_message(update.effective_chat.id, "❌ Could not extract Qwen token from that input.")
+            return
+        state = self._get_state(update.effective_user.id)
+        status = await self._build_status_text(state)
+        await context.bot.send_message(
+            update.effective_chat.id,
+            f"✅ <b>QWEN_USER_TOKEN</b> updated in memory.\n\n{status}",
+            parse_mode=ParseMode.HTML,
+        )
+
     async def cmd_setqwen(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
@@ -676,7 +703,7 @@ class DualAIBotController:
             return
 
         caption = (msg.caption or "").strip()
-        if msg.document and caption.lower().startswith(("/settoken", "/setcookies", "/setqwen")):
+        if msg.document and caption.lower().startswith(("/settoken", "/setcookies", "/setqwen", "/setqwentoken")):
             tg_file = await context.bot.get_file(msg.document.file_id)
             raw_text = bytes(await tg_file.download_as_bytearray()).decode("utf-8", errors="ignore")
             try:
@@ -691,6 +718,13 @@ class DualAIBotController:
             elif cmd == "/setcookies":
                 cnt = self.ds.update_cookies(raw_text)
                 reply = f"✅ {cnt} DeepSeek cookies loaded from file!" if cnt else "❌ No cookies found in file."
+            elif cmd == "/setqwentoken":
+                ok = self.qwen.update_token(raw_text)
+                if ok:
+                    st_txt = await self._build_status_text(state)
+                    await context.bot.send_message(update.effective_chat.id, f"✅ QWEN_USER_TOKEN loaded from file!\n\n{st_txt}", parse_mode=ParseMode.HTML)
+                    return
+                reply = "❌ 'token' not found in that JSON file."
             else:
                 cnt = self.qwen.update_cookies(raw_text)
                 if cnt:
@@ -980,6 +1014,7 @@ BOT_COMMANDS = [
     BotCommand("status", "Check DeepSeek + Qwen Auth & Cron"),
     BotCommand("settoken", "Hot-update DeepSeek USER_TOKEN"),
     BotCommand("setcookies", "Hot-update DeepSeek COOKIES"),
+    BotCommand("setqwentoken", "Hot-update QWEN_USER_TOKEN (or upload .json)"),
     BotCommand("setqwen", "Hot-update QWEN_COOKIES (or upload .json)"),
     BotCommand("help", "Show all commands"),
 ]
@@ -1003,6 +1038,7 @@ def register_handlers(app: Application, controller: DualAIBotController) -> None
     app.add_handler(CommandHandler("status", controller.cmd_status))
     app.add_handler(CommandHandler("settoken", controller.cmd_settoken))
     app.add_handler(CommandHandler("setcookies", controller.cmd_setcookies))
+    app.add_handler(CommandHandler("setqwentoken", controller.cmd_setqwentoken))
     app.add_handler(CommandHandler("setqwen", controller.cmd_setqwen))
     app.add_handler(CallbackQueryHandler(controller.on_callback))
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND, controller.on_message))

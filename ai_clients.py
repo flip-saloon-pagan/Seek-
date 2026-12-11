@@ -739,7 +739,8 @@ class DeepSeekClient:
 
 
 class QwenClient:
-    def __init__(self, cookies_raw: str) -> None:
+    def __init__(self, user_token: str = "", cookies_raw: str = "") -> None:
+        self.user_token: str = parse_user_token(user_token)
         self.cookies: Dict[str, str] = parse_cookies(cookies_raw, raw_token_cookie_name="token")
         self._session: Optional[AsyncSession] = None
         self._impersonate: str = IMPERSONATE_PROFILES[0]
@@ -749,7 +750,8 @@ class QwenClient:
 
     def _auth_token(self) -> str:
         return (
-            self.cookies.get("token")
+            self.user_token
+            or self.cookies.get("token")
             or self.cookies.get("access_token")
             or self.cookies.get("login_tongyi_ticket")
             or ""
@@ -766,7 +768,21 @@ class QwenClient:
             "models_count": len(self.available_models),
         }
 
+    def update_token(self, raw: str) -> bool:
+        parsed = parse_user_token(raw)
+        if parsed:
+            self.user_token = parsed
+            self._models_discovered = False
+            return True
+        return False
+
     def update_cookies(self, raw: str) -> int:
+        # Also allow pasting a localStorage JSON dump into /setqwen cleanly
+        tok = parse_user_token(raw)
+        if tok and raw.strip().startswith("{") and '"localStorage"' in raw:
+            self.user_token = tok
+            self._models_discovered = False
+            return 1
         parsed = parse_cookies(raw, raw_token_cookie_name="token")
         if parsed:
             self.cookies = parsed
@@ -818,8 +834,11 @@ class QwenClient:
         tok = self._auth_token()
         if tok:
             h["Authorization"] = f"Bearer {tok}"
-        if self.cookies:
-            h["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items() if k and v is not None)
+        cookie_map = dict(self.cookies)
+        if tok and "token" not in cookie_map:
+            cookie_map["token"] = tok
+        if cookie_map:
+            h["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookie_map.items() if k and v is not None)
         if extra:
             h.update(extra)
         return h
@@ -861,7 +880,7 @@ class QwenClient:
     async def verify_auth(self) -> Dict[str, Any]:
         if not self._auth_token():
             raise AIProviderError(
-                "QWEN_COOKIES missing 'token' cookie. Export cookies from chat.qwen.ai via J2TEAM and send /setqwen.",
+                "QWEN_USER_TOKEN missing (and no 'token' cookie in QWEN_COOKIES). Set QWEN_USER_TOKEN in Render ENV or send /setqwentoken.",
                 auth_expired=True,
             )
         session = await self._get_session()
@@ -881,7 +900,7 @@ class QwenClient:
 
     async def create_session(self, model: str) -> str:
         if not self._auth_token():
-            raise AIProviderError("QWEN_COOKIES not set. Add in Render ENV or send /setqwen.", auth_expired=True)
+            raise AIProviderError("QWEN_USER_TOKEN missing! Set QWEN_USER_TOKEN in Render ENV or send /setqwentoken (or upload qwen_storage.json).", auth_expired=True)
         session = await self._get_session()
         payload = {
             "title": "New Chat",
@@ -915,7 +934,7 @@ class QwenClient:
         cancel_event: Optional[asyncio.Event] = None,
     ) -> AsyncGenerator[StreamDelta, None]:
         if not self._auth_token():
-            raise AIProviderError("QWEN_COOKIES not set. Add in Render ENV or send /setqwen.", auth_expired=True)
+            raise AIProviderError("QWEN_USER_TOKEN missing! Set QWEN_USER_TOKEN in Render ENV or send /setqwentoken (or upload qwen_storage.json).", auth_expired=True)
 
         self._req_count += 1
         now_sec = int(time.time())
