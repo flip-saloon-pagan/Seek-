@@ -544,6 +544,12 @@ class DeepSeekClient:
                     msg = data.get("msg") or f"API error code {code}"
                     is_auth = code in (40001, 40002, 40003, 10001) or "token" in msg.lower() or "login" in msg.lower()
                     raise DeepSeekError(f"DeepSeek API error ({code}): {msg}", code=code, auth_expired=is_auth)
+                inner_data = data.get("data") or {}
+                biz_code = inner_data.get("biz_code") if isinstance(inner_data, dict) else None
+                if biz_code not in (0, None):
+                    biz_msg = inner_data.get("biz_msg") or f"biz_code {biz_code}"
+                    is_auth = biz_code in (40001, 40002, 40003, 10001) or "token" in biz_msg.lower() or "login" in biz_msg.lower()
+                    raise DeepSeekError(f"DeepSeek API error ({biz_code}): {biz_msg}", code=biz_code, auth_expired=is_auth)
                 return data
             except DeepSeekError as exc:
                 if exc.auth_expired or attempt >= retries:
@@ -596,7 +602,13 @@ class DeepSeekClient:
         """Creates a new DeepSeek web chat session and returns chat_session_id."""
         data = await self._post_json("/chat_session/create", {"character_id": None})
         biz = (data.get("data") or {}).get("biz_data") or data.get("data") or {}
-        session_id = biz.get("id") or biz.get("chat_session_id")
+        chat_sess = biz.get("chat_session") if isinstance(biz.get("chat_session"), dict) else {}
+        session_id = (
+            chat_sess.get("id")
+            or chat_sess.get("chat_session_id")
+            or biz.get("id")
+            or biz.get("chat_session_id")
+        )
         if not session_id:
             raise DeepSeekError(f"Could not extract chat_session_id from response: {data}")
         return str(session_id)
@@ -665,7 +677,8 @@ class DeepSeekClient:
         self._check_http_errors(resp.status_code, resp.text)
         data = resp.json()
         biz = (data.get("data") or {}).get("biz_data") or data.get("data") or {}
-        file_id = biz.get("id")
+        file_obj = biz.get("file") if isinstance(biz.get("file"), dict) else {}
+        file_id = file_obj.get("id") or biz.get("id")
         if not file_id:
             raise DeepSeekError(f"File upload failed: {data.get('msg', data)}")
 
@@ -714,6 +727,7 @@ class DeepSeekClient:
         payload: Dict[str, Any] = {
             "chat_session_id": chat_session_id,
             "parent_message_id": parent_message_id,
+            "model_type": "default",
             "prompt": prompt,
             "ref_file_ids": ref_file_ids or [],
             "thinking_enabled": bool(thinking_enabled),
