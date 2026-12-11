@@ -1,9 +1,12 @@
 """
-Advanced Telegram Bot Handlers for DeepSeek Web API
-- Strict owner-only access control via TG_ID (single or comma-separated IDs)
-- Live rate-limited streaming with collapsible R1 thinking blocks & clickable search citations
-- Interactive inline control panel, multi-session switching, stop generation, regenerate, export .md
-- Native file/photo upload to DeepSeek + hot credential refresh (/settoken, /setcookies + .json upload)
+Unified Dual-AI Telegram Bot Handlers (DeepSeek + Perplexity)
+- DEFAULT OFF ON BOOT: Both DeepSeek and Perplexity start OFF until explicitly turned ON
+- STRICT MUTUAL EXCLUSION: Only ONE provider (DeepSeek OR Perplexity) can be ON at any time
+  * Turning DeepSeek ON automatically turns Perplexity OFF
+  * Turning Perplexity ON automatically turns DeepSeek OFF
+  * /off turns both OFF
+- Full live streaming, collapsible reasoning, clickable citations, multi-sessions, export .md,
+  file uploads (DeepSeek), and hot credential updates (/settoken, /setcookies, /setpplx + .json upload)
 """
 
 from __future__ import annotations
@@ -29,36 +32,57 @@ from telegram.ext import (
     filters,
 )
 
-from deepseek_client import DeepSeekClient, DeepSeekError
+from ai_clients import (
+    PPLX_MODES,
+    PPLX_SOURCES,
+    AIProviderError,
+    DeepSeekClient,
+    PerplexityClient,
+)
 
 logger = logging.getLogger("bot_handlers")
 
 TELEGRAM_MAX_LEN = 3950
-STREAM_EDIT_INTERVAL = 1.25  # Seconds between live edits (safe against Telegram flood limits)
+STREAM_EDIT_INTERVAL = 1.25
 
 
 # ---------------------------------------------------------------------------
-# User State & Session Models
+# Per-User State (Starts with BOTH AIs OFF!)
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class ChatThread:
-    session_id: str
+    provider: str  # "deepseek" | "perplexity"
+    session_id: str  # DeepSeek chat_session_id OR Perplexity backend_uuid
     title: str = "New Chat"
     parent_message_id: Optional[int] = None
+    read_write_token: str = ""
     history: List[Tuple[str, str]] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
 
 
 @dataclass
 class UserState:
-    thinking_enabled: bool = True
-    search_enabled: bool = False
+    # CRITICAL: None on startup -> BOTH DeepSeek & Perplexity are OFF by default!
+    active_provider: Optional[str] = None  # None | "deepseek" | "perplexity"
+
+    # DeepSeek toggles
+    ds_thinking: bool = True
+    ds_search: bool = False
     show_thinking: bool = True
     live_stream: bool = True
-    active_thread_idx: int = 0
-    threads: List[ChatThread] = field(default_factory=list)
+
+    # Perplexity toggles
+    pplx_mode: str = "auto"      # "auto" | "pro" | "research"
+    pplx_source: str = "web"     # "web" | "academic" | "social"
+
+    # Separate session pools per provider
+    ds_threads: List[ChatThread] = field(default_factory=list)
+    ds_active_idx: int = 0
+    pplx_threads: List[ChatThread] = field(default_factory=list)
+    pplx_active_idx: int = 0
+
     last_prompt: str = ""
     last_file_ids: List[str] = field(default_factory=list)
     generating: bool = False
@@ -66,20 +90,18 @@ class UserState:
 
 
 # ---------------------------------------------------------------------------
-# Markdown -> Safe Telegram HTML Converter + Smart Splitter
+# Markdown -> Safe Telegram HTML Converter
 # ---------------------------------------------------------------------------
 
 
 def md_to_tg_html(text: str) -> str:
-    """Converts common DeepSeek Markdown into Telegram-safe HTML without breaking code blocks."""
     if not text:
         return ""
-
     placeholders: List[str] = []
 
-    def _stash(html_snippet: str) -> str:
+    def _stash(snippet: str) -> str:
         idx = len(placeholders)
-        placeholders.append(html_snippet)
+        placeholders.append(snippet)
         return f"\x00PH{idx}\x00"
 
     def _code_block(match: re.Match) -> str:
@@ -90,57 +112,54 @@ def md_to_tg_html(text: str) -> str:
         return _stash(f"<pre><code>{code}</code></pre>")
 
     text = re.sub(r"```([^\n`]*)\n(.*?)```", _code_block, text, flags=re.DOTALL)
-
-    def _inline_code(match: re.Match) -> str:
-        return _stash(f"<code>{html.escape(match.group(1))}</code>")
-
-    text = re.sub(r"`([^`\n]+)`", _inline_code, text)
+    text = re.sub(r"`([^`\n]+)`", lambda m: _stash(f"<code>{html.escape(m.group(1))}</code>"), text)
     text = html.escape(text)
-    text = re.sub(
-        r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
-        lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>',
-        text,
-    )
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', text)
     text = re.sub(r"^#{1,6}\s+(.+)$", r"<b>\1</b>", text, flags=re.MULTILINE)
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
     text = re.sub(r"__(.+?)__", r"<b>\1</b>", text, flags=re.DOTALL)
     text = re.sub(r"~~(.+?)~~", r"<s>\1</s>", text)
     text = re.sub(r"(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)", r"<i>\1</i>", text)
-
     for idx, snippet in enumerate(placeholders):
         text = text.replace(f"\x00PH{idx}\x00", snippet)
-
     return text
 
 
-def split_text_chunks(text: str, limit: int = TELEGRAM_MAX_LEN) -> List[str]:
+def split_text_chunks(text: str, limit: int = 3200) -> List[str]:
     if len(text) <= limit:
         return [text]
     chunks: List[str] = []
-    remaining = text
-    while len(remaining) > limit:
-        cut = remaining.rfind("\n\n", 0, limit)
+    rem = text
+    while len(rem) > limit:
+        cut = rem.rfind("\n\n", 0, limit)
         if cut < limit // 3:
-            cut = remaining.rfind("\n", 0, limit)
+            cut = rem.rfind("\n", 0, limit)
         if cut < limit // 3:
-            cut = remaining.rfind(" ", 0, limit)
+            cut = rem.rfind(" ", 0, limit)
         if cut <= 0:
             cut = limit
-        chunks.append(remaining[:cut].rstrip())
-        remaining = remaining[cut:].lstrip()
-    if remaining:
-        chunks.append(remaining)
+        chunks.append(rem[:cut].rstrip())
+        rem = rem[cut:].lstrip()
+    if rem:
+        chunks.append(rem)
     return chunks
 
 
 # ---------------------------------------------------------------------------
-# Bot Controller
+# Dual-AI Bot Controller
 # ---------------------------------------------------------------------------
 
 
-class DeepSeekBotController:
-    def __init__(self, ds_client: DeepSeekClient, allowed_ids: Set[int], stats_provider=None) -> None:
+class DualAIBotController:
+    def __init__(
+        self,
+        ds_client: DeepSeekClient,
+        pplx_client: PerplexityClient,
+        allowed_ids: Set[int],
+        stats_provider=None,
+    ) -> None:
         self.ds = ds_client
+        self.pplx = pplx_client
         self.allowed_ids = allowed_ids
         self.stats_provider = stats_provider
         self.users: Dict[int, UserState] = {}
@@ -149,70 +168,123 @@ class DeepSeekBotController:
         user = update.effective_user
         if not user:
             return False
-        if not self.allowed_ids:
-            return True
-        return user.id in self.allowed_ids
+        return (not self.allowed_ids) or (user.id in self.allowed_ids)
 
     def _get_state(self, user_id: int) -> UserState:
         if user_id not in self.users:
             self.users[user_id] = UserState()
         return self.users[user_id]
 
-    async def _ensure_thread(self, state: UserState) -> ChatThread:
-        if not state.threads:
-            sid = await self.ds.create_session()
-            state.threads.append(ChatThread(session_id=sid, title="Chat #1"))
-            state.active_thread_idx = 0
-        if state.active_thread_idx >= len(state.threads):
-            state.active_thread_idx = len(state.threads) - 1
-        return state.threads[state.active_thread_idx]
-
-    def _control_keyboard(self, state: UserState) -> InlineKeyboardMarkup:
-        think_lbl = f"🧠 DeepThink: {'ON' if state.thinking_enabled else 'OFF'}"
-        search_lbl = f"🌐 Web Search: {'ON' if state.search_enabled else 'OFF'}"
-        show_t_lbl = f"👁 Show CoT: {'ON' if state.show_thinking else 'OFF'}"
-        stream_lbl = f"⚡ Stream: {'ON' if state.live_stream else 'OFF'}"
-        return InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(think_lbl, callback_data="toggle:think"),
-                    InlineKeyboardButton(search_lbl, callback_data="toggle:search"),
-                ],
-                [
-                    InlineKeyboardButton(show_t_lbl, callback_data="toggle:show_think"),
-                    InlineKeyboardButton(stream_lbl, callback_data="toggle:stream"),
-                ],
-                [
-                    InlineKeyboardButton("🆕 New Chat", callback_data="action:new"),
-                    InlineKeyboardButton("📚 Sessions", callback_data="action:sessions"),
-                ],
-                [
-                    InlineKeyboardButton("📥 Export .md", callback_data="action:export"),
-                    InlineKeyboardButton("📊 Auth Status", callback_data="action:status"),
-                ],
-            ]
-        )
-
-    def _action_keyboard(self, generating: bool = False) -> InlineKeyboardMarkup:
-        if generating:
-            return InlineKeyboardMarkup([[InlineKeyboardButton("⏹ Stop Generation", callback_data="action:stop")]])
-        return InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("🔄 Regenerate", callback_data="action:regen"),
-                    InlineKeyboardButton("🆕 New Chat", callback_data="action:new"),
-                    InlineKeyboardButton("⚙️ Menu", callback_data="action:menu"),
-                ]
-            ]
-        )
-
     async def _reject_unauthorized(self, update: Update) -> None:
-        uid = update.effective_user.id if update.effective_user else "unknown"
-        logger.warning("Blocked unauthorized user_id=%s", uid)
         if update.message:
             await update.message.reply_text("⛔ Private Bot: Access Denied.")
         elif update.callback_query:
             await update.callback_query.answer("⛔ Access Denied", show_alert=True)
+
+    # ---- Mutual Exclusion Switcher ----
+
+    def _set_provider(self, state: UserState, provider: Optional[str]) -> str:
+        """Strictly enables ONLY ONE provider at a time (or turns both OFF)."""
+        state.active_provider = provider
+        if provider == "deepseek":
+            return "🟢 <b>DeepSeek: ON</b>  |  ⚫ <b>Perplexity: OFF</b>"
+        if provider == "perplexity":
+            return "⚫ <b>DeepSeek: OFF</b>  |  🟢 <b>Perplexity: ON</b>"
+        return "🔴 <b>DeepSeek: OFF</b>  |  🔴 <b>Perplexity: OFF</b>"
+
+    # ---- Keyboards ----
+
+    def _power_status_line(self, state: UserState) -> str:
+        if state.active_provider == "deepseek":
+            return "🟢 <b>Active AI: DeepSeek</b> (Perplexity OFF)"
+        if state.active_provider == "perplexity":
+            return "🟢 <b>Active AI: Perplexity</b> (DeepSeek OFF)"
+        return "⚪ <b>Active AI: NONE</b> (Both DeepSeek & Perplexity are OFF)"
+
+    def _control_keyboard(self, state: UserState) -> InlineKeyboardMarkup:
+        ds_btn = InlineKeyboardButton(
+            "🟢 DeepSeek: ON" if state.active_provider == "deepseek" else "⚫ DeepSeek: OFF",
+            callback_data="power:deepseek",
+        )
+        pplx_btn = InlineKeyboardButton(
+            "🟢 Perplexity: ON" if state.active_provider == "perplexity" else "⚫ Perplexity: OFF",
+            callback_data="power:perplexity",
+        )
+        rows = [[ds_btn, pplx_btn]]
+
+        if state.active_provider is not None:
+            rows.append([InlineKeyboardButton("🔴 Turn Both OFF", callback_data="power:off")])
+
+        if state.active_provider == "deepseek":
+            rows.append([
+                InlineKeyboardButton(f"🧠 DeepThink: {'ON' if state.ds_thinking else 'OFF'}", callback_data="toggle:ds_think"),
+                InlineKeyboardButton(f"🌐 Search: {'ON' if state.ds_search else 'OFF'}", callback_data="toggle:ds_search"),
+            ])
+            rows.append([
+                InlineKeyboardButton(f"👁 Show CoT: {'ON' if state.show_thinking else 'OFF'}", callback_data="toggle:show_think"),
+                InlineKeyboardButton(f"⚡ Stream: {'ON' if state.live_stream else 'OFF'}", callback_data="toggle:stream"),
+            ])
+        elif state.active_provider == "perplexity":
+            mode_lbl = PPLX_MODES[state.pplx_mode][2]
+            src_lbl = PPLX_SOURCES[state.pplx_source][1]
+            rows.append([
+                InlineKeyboardButton(f"Mode: {mode_lbl}", callback_data="toggle:pplx_mode"),
+                InlineKeyboardButton(f"Focus: {src_lbl}", callback_data="toggle:pplx_source"),
+            ])
+            rows.append([
+                InlineKeyboardButton(f"⚡ Stream: {'ON' if state.live_stream else 'OFF'}", callback_data="toggle:stream"),
+            ])
+
+        rows.append([
+            InlineKeyboardButton("🆕 New Chat", callback_data="action:new"),
+            InlineKeyboardButton("📚 Sessions", callback_data="action:sessions"),
+        ])
+        rows.append([
+            InlineKeyboardButton("📥 Export .md", callback_data="action:export"),
+            InlineKeyboardButton("📊 Auth Status", callback_data="action:status"),
+        ])
+        return InlineKeyboardMarkup(rows)
+
+    def _quick_power_keyboard(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🟢 Turn ON DeepSeek", callback_data="power:deepseek"),
+                InlineKeyboardButton("🟢 Turn ON Perplexity", callback_data="power:perplexity"),
+            ]
+        ])
+
+    def _action_keyboard(self, generating: bool = False) -> InlineKeyboardMarkup:
+        if generating:
+            return InlineKeyboardMarkup([[InlineKeyboardButton("⏹ Stop Generation", callback_data="action:stop")]])
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🔄 Regenerate", callback_data="action:regen"),
+                InlineKeyboardButton("🆕 New Chat", callback_data="action:new"),
+                InlineKeyboardButton("⚙️ Menu", callback_data="action:menu"),
+            ]
+        ])
+
+    # ---- Session Helpers ----
+
+    def _active_threads_list(self, state: UserState) -> Tuple[List[ChatThread], int]:
+        if state.active_provider == "perplexity":
+            return state.pplx_threads, state.pplx_active_idx
+        return state.ds_threads, state.ds_active_idx
+
+    async def _ensure_thread(self, state: UserState) -> ChatThread:
+        if state.active_provider == "deepseek":
+            if not state.ds_threads:
+                sid = await self.ds.create_session()
+                state.ds_threads.append(ChatThread(provider="deepseek", session_id=sid, title="DS Chat #1"))
+                state.ds_active_idx = 0
+            state.ds_active_idx = min(state.ds_active_idx, len(state.ds_threads) - 1)
+            return state.ds_threads[state.ds_active_idx]
+        else:
+            if not state.pplx_threads:
+                state.pplx_threads.append(ChatThread(provider="perplexity", session_id="", title="PPLX Chat #1"))
+                state.pplx_active_idx = 0
+            state.pplx_active_idx = min(state.pplx_active_idx, len(state.pplx_threads) - 1)
+            return state.pplx_threads[state.pplx_active_idx]
 
     # ---- Commands ----
 
@@ -221,80 +293,110 @@ class DeepSeekBotController:
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
         text = (
-            "<b>DeepSeek Pro Bot Ready</b> ⚡\n\n"
-            "Direct web-session engine with auto-PoW, TLS stealth, DeepThink (R1), Web Search, "
-            "multi-turn memory, and native file/image analysis.\n\n"
-            "• Seedha message bhejo ya photo/PDF/code file drop karo.\n"
-            "• Neeche buttons se <b>DeepThink</b>, <b>Web Search</b>, aur <b>Sessions</b> control karo."
+            "<b>Dual-AI Bot Ready (DeepSeek + Perplexity)</b> ⚡\n\n"
+            f"{self._power_status_line(state)}\n\n"
+            "• Boot pe dono AIs <b>OFF</b> rehte hain.\n"
+            "• Neeche se <b>DeepSeek</b> ya <b>Perplexity</b> mein se koi <b>ek</b> ON karo (doosra automatically OFF ho jaayega)."
         )
         await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=self._control_keyboard(state))
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
-        help_text = (
+        text = (
             "<b>Commands</b>\n"
-            "/menu — Interactive Settings Panel\n"
-            "/new — Start fresh DeepSeek conversation\n"
-            "/think — Toggle DeepThink (R1) reasoning\n"
-            "/search — Toggle real-time Web Search\n"
-            "/sessions — Switch between active chat threads\n"
-            "/stop — Cancel ongoing generation\n"
-            "/export — Download current chat as Markdown (.md)\n"
-            "/status — Verify DeepSeek Auth, Token/Cookie diagnostics & Cron\n"
-            "/settoken <code>&lt;token&gt;</code> — Hot-update USER_TOKEN (or send .json file with caption /settoken)\n"
-            "/setcookies <code>&lt;cookies&gt;</code> — Hot-update COOKIES (or send .json file with caption /setcookies)"
+            "/menu — Power Switch & Settings Panel\n"
+            "/deepseek — Turn ON DeepSeek (turns Perplexity OFF)\n"
+            "/perplexity — Turn ON Perplexity (turns DeepSeek OFF)\n"
+            "/off — Turn BOTH AIs OFF\n"
+            "/new — Start fresh chat in active AI\n"
+            "/think — Toggle DeepSeek R1 DeepThink\n"
+            "/search — Toggle DeepSeek Web Search\n"
+            "/sessions — Switch chat threads\n"
+            "/stop — Stop current generation\n"
+            "/export — Export active chat as .md\n"
+            "/status — Check DeepSeek + Perplexity Auth & Cron status\n"
+            "/settoken — Hot-update DeepSeek USER_TOKEN (or upload .json)\n"
+            "/setcookies — Hot-update DeepSeek COOKIES (or upload .json)\n"
+            "/setpplx — Hot-update PERPLEXITY_COOKIES (or upload .json)"
         )
-        await update.message.reply_text(help_text, parse_mode=ParseMode.HTML)
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
     async def cmd_menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
         await update.message.reply_text(
-            "⚙️ <b>DeepSeek Control Panel</b>",
+            f"⚙️ <b>Dual-AI Control Panel</b>\n{self._power_status_line(state)}",
             parse_mode=ParseMode.HTML,
             reply_markup=self._control_keyboard(state),
         )
+
+    async def cmd_deepseek(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_allowed(update):
+            return await self._reject_unauthorized(update)
+        state = self._get_state(update.effective_user.id)
+        banner = self._set_provider(state, "deepseek")
+        await update.message.reply_text(banner, parse_mode=ParseMode.HTML, reply_markup=self._control_keyboard(state))
+
+    async def cmd_perplexity(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_allowed(update):
+            return await self._reject_unauthorized(update)
+        state = self._get_state(update.effective_user.id)
+        banner = self._set_provider(state, "perplexity")
+        await update.message.reply_text(banner, parse_mode=ParseMode.HTML, reply_markup=self._control_keyboard(state))
+
+    async def cmd_off(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_allowed(update):
+            return await self._reject_unauthorized(update)
+        state = self._get_state(update.effective_user.id)
+        banner = self._set_provider(state, None)
+        await update.message.reply_text(banner, parse_mode=ParseMode.HTML, reply_markup=self._control_keyboard(state))
 
     async def cmd_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
-        try:
-            sid = await self.ds.create_session()
-            idx = len(state.threads) + 1
-            state.threads.append(ChatThread(session_id=sid, title=f"Chat #{idx}"))
-            if len(state.threads) > 10:
-                old = state.threads.pop(0)
-                asyncio.create_task(self.ds.delete_session(old.session_id))
-            state.active_thread_idx = len(state.threads) - 1
+        if state.active_provider is None:
             await update.message.reply_text(
-                f"🆕 Fresh session started: <b>{state.threads[-1].title}</b>",
-                parse_mode=ParseMode.HTML,
+                "⚪ Both AIs are OFF. Pehle koi ek ON karo:",
+                reply_markup=self._quick_power_keyboard(),
             )
-        except DeepSeekError as exc:
-            await update.message.reply_text(f"❌ {exc}")
+            return
+        await self._create_new_chat(update.effective_chat.id, context, state)
+
+    async def _create_new_chat(self, chat_id: int, context: ContextTypes.DEFAULT_TYPE, state: UserState) -> None:
+        if state.active_provider == "deepseek":
+            try:
+                sid = await self.ds.create_session()
+                state.ds_threads.append(ChatThread(provider="deepseek", session_id=sid, title=f"DS Chat #{len(state.ds_threads)+1}"))
+                if len(state.ds_threads) > 10:
+                    old = state.ds_threads.pop(0)
+                    asyncio.create_task(self.ds.delete_session(old.session_id))
+                state.ds_active_idx = len(state.ds_threads) - 1
+                await context.bot.send_message(chat_id, f"🆕 Fresh DeepSeek session: <b>{state.ds_threads[-1].title}</b>", parse_mode=ParseMode.HTML)
+            except AIProviderError as exc:
+                await context.bot.send_message(chat_id, f"❌ {exc}")
+        elif state.active_provider == "perplexity":
+            state.pplx_threads.append(ChatThread(provider="perplexity", session_id="", title=f"PPLX Chat #{len(state.pplx_threads)+1}"))
+            if len(state.pplx_threads) > 10:
+                state.pplx_threads.pop(0)
+            state.pplx_active_idx = len(state.pplx_threads) - 1
+            await context.bot.send_message(chat_id, f"🆕 Fresh Perplexity thread: <b>{state.pplx_threads[-1].title}</b>", parse_mode=ParseMode.HTML)
 
     async def cmd_think(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
-        state.thinking_enabled = not state.thinking_enabled
-        await update.message.reply_text(
-            f"🧠 DeepThink (R1) is now <b>{'ON' if state.thinking_enabled else 'OFF'}</b>",
-            parse_mode=ParseMode.HTML,
-        )
+        state.ds_thinking = not state.ds_thinking
+        await update.message.reply_text(f"🧠 DeepSeek DeepThink: <b>{'ON' if state.ds_thinking else 'OFF'}</b>", parse_mode=ParseMode.HTML)
 
     async def cmd_search(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
-        state.search_enabled = not state.search_enabled
-        await update.message.reply_text(
-            f"🌐 Web Search is now <b>{'ON' if state.search_enabled else 'OFF'}</b>",
-            parse_mode=ParseMode.HTML,
-        )
+        state.ds_search = not state.ds_search
+        await update.message.reply_text(f"🌐 DeepSeek Web Search: <b>{'ON' if state.ds_search else 'OFF'}</b>", parse_mode=ParseMode.HTML)
 
     async def cmd_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
@@ -313,17 +415,21 @@ class DeepSeekBotController:
         await self._send_sessions_picker(update.effective_chat.id, context, state)
 
     async def _send_sessions_picker(self, chat_id: int, context: ContextTypes.DEFAULT_TYPE, state: UserState) -> None:
-        if not state.threads:
-            await context.bot.send_message(chat_id, "No active sessions yet. Send any message to start one!")
+        if state.active_provider is None:
+            await context.bot.send_message(chat_id, "⚪ Turn ON DeepSeek or Perplexity first.", reply_markup=self._quick_power_keyboard())
+            return
+        threads, active_idx = self._active_threads_list(state)
+        if not threads:
+            await context.bot.send_message(chat_id, f"No active {state.active_provider.title()} sessions yet.")
             return
         rows = []
-        for i, th in enumerate(state.threads):
-            marker = "✅ " if i == state.active_thread_idx else "💬 "
-            rows.append([InlineKeyboardButton(f"{marker}{th.title} ({len(th.history)//2} turns)", callback_data=f"sess:{i}")])
+        for i, th in enumerate(threads):
+            marker = "✅ " if i == active_idx else "💬 "
+            rows.append([InlineKeyboardButton(f"{marker}{th.title} ({len(th.history)//2} turns)", callback_data=f"sess:{state.active_provider}:{i}")])
         rows.append([InlineKeyboardButton("🆕 New Chat", callback_data="action:new")])
         await context.bot.send_message(
             chat_id,
-            "📚 <b>Your Active Sessions</b>\nTap any thread to switch:",
+            f"📚 <b>{state.active_provider.title()} Sessions</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(rows),
         )
@@ -335,88 +441,85 @@ class DeepSeekBotController:
         await self._do_export(update.effective_chat.id, context, state)
 
     async def _do_export(self, chat_id: int, context: ContextTypes.DEFAULT_TYPE, state: UserState) -> None:
-        if not state.threads or not state.threads[state.active_thread_idx].history:
+        if state.active_provider is None:
+            await context.bot.send_message(chat_id, "⚪ Turn ON an AI first to export its active chat.")
+            return
+        threads, active_idx = self._active_threads_list(state)
+        if not threads or not threads[active_idx].history:
             await context.bot.send_message(chat_id, "Current session has no messages to export.")
             return
-        th = state.threads[state.active_thread_idx]
-        lines = [f"# {th.title}\n"]
+        th = threads[active_idx]
+        lines = [f"# {th.title} ({th.provider.title()})\n"]
         for role, content in th.history:
-            header = "## User" if role == "user" else "## DeepSeek"
-            lines.append(f"{header}\n\n{content}\n")
+            lines.append(f"## {'User' if role == 'user' else th.provider.title()}\n\n{content}\n")
         bio = io.BytesIO("\n".join(lines).encode("utf-8"))
-        bio.name = f"deepseek_{th.session_id[:8]}.md"
+        bio.name = f"{th.provider}_{int(time.time())}.md"
         await context.bot.send_document(chat_id=chat_id, document=bio, caption=f"📥 Exported {th.title}")
 
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
-        msg = await update.message.reply_text("🔍 Checking DeepSeek session & server health...")
-        text = await self._build_status_text()
+        state = self._get_state(update.effective_user.id)
+        msg = await update.message.reply_text("🔍 Checking DeepSeek & Perplexity health...")
+        text = await self._build_status_text(state)
         await msg.edit_text(text, parse_mode=ParseMode.HTML)
 
-    async def _build_status_text(self) -> str:
-        diag = self.ds.credential_diagnostics()
-        diag_lines = (
-            f"🔑 <b>Token:</b> <code>{html.escape(diag['token_preview'])}</code> ({diag['token_len']} chars)\n"
-            f"🍪 <b>Cookies:</b> {diag['cookies_count']} loaded "
-            f"(ds_session: {'✅' if diag['has_ds_session'] else '❌'}, waf: {'✅' if diag['has_waf_token'] else '⚠️'})\n"
-            f"📱 <b>Device ID:</b> <code>{html.escape(diag['device_id'])}</code>"
-        )
-        cron_line = ""
-        if self.stats_provider:
-            st = self.stats_provider()
-            uptime_m = int(st.get("uptime_sec", 0) // 60)
-            pings = st.get("cron_pings", 0)
-            last_ping = st.get("last_ping_ago")
-            cron_line = f"\n⏱ <b>Uptime:</b> {uptime_m}m | <b>Cron Pings:</b> {pings} ({last_ping})"
+    async def _build_status_text(self, state: UserState) -> str:
+        lines = [self._power_status_line(state), ""]
+
+        # DeepSeek check
+        ds_d = self.ds.diagnostics()
         try:
-            info = await self.ds.verify_auth()
-            return (
-                "🟢 <b>DeepSeek Connection: HEALTHY</b>\n"
-                f"👤 <b>Account:</b> <code>{html.escape(str(info['email']))}</code>\n"
-                f"🛡 <b>TLS Profile:</b> <code>{info['impersonate']}</code>\n"
-                f"⚡ <b>PoW Engine:</b> <code>{info['pow_engine']}</code> ({info['last_pow_ms']}ms)\n"
-                f"📊 <b>Requests:</b> {info['requests_served']}\n"
-                f"{diag_lines}"
-                f"{cron_line}"
+            ds_info = await self.ds.verify_auth()
+            lines.append(
+                f"🟢 <b>DeepSeek:</b> HEALTHY (<code>{html.escape(str(ds_info['account']))}</code>)\n"
+                f"   Token: <code>{html.escape(ds_d['token_preview'])}</code> | Cookies: {ds_d['cookies_count']} | PoW: {ds_d['pow_engine']} ({ds_d['last_pow_ms']}ms)"
             )
         except Exception as exc:
-            return (
-                "🔴 <b>DeepSeek Connection: ISSUE</b>\n"
-                f"⚠️ <code>{html.escape(str(exc))}</code>\n\n"
-                f"{diag_lines}\n"
-                "👉 Use <code>/settoken</code> or <code>/setcookies</code> (or send a .json file with that caption)."
-                f"{cron_line}"
+            lines.append(
+                f"🔴 <b>DeepSeek:</b> <code>{html.escape(str(exc))}</code>\n"
+                f"   Token: <code>{html.escape(ds_d['token_preview'])}</code> | Cookies: {ds_d['cookies_count']}"
             )
+
+        # Perplexity check
+        px_d = self.pplx.diagnostics()
+        try:
+            px_info = await self.pplx.verify_auth()
+            lines.append(
+                f"🟢 <b>Perplexity:</b> HEALTHY (<code>{html.escape(str(px_info['account']))}</code>)\n"
+                f"   Session: <code>{html.escape(px_d['token_preview'])}</code> | Cookies: {px_d['cookies_count']} | Reqs: {px_d['requests']}"
+            )
+        except Exception as exc:
+            lines.append(
+                f"🔴 <b>Perplexity:</b> <code>{html.escape(str(exc))}</code>\n"
+                f"   Session: <code>{html.escape(px_d['token_preview'])}</code> | Cookies: {px_d['cookies_count']}"
+            )
+
+        if self.stats_provider:
+            st = self.stats_provider()
+            lines.append(
+                f"\n⏱ <b>Uptime:</b> {int(st.get('uptime_sec', 0)//60)}m | "
+                f"<b>Cron Pings:</b> {st.get('cron_pings', 0)} ({st.get('last_ping_ago')})"
+            )
+        return "\n".join(lines)
+
+    # ---- Hot Credential Updates ----
 
     async def cmd_settoken(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
         raw = " ".join(context.args).strip()
         if not raw:
-            await update.message.reply_text(
-                "Usage: <code>/settoken YOUR_USER_TOKEN</code>\n"
-                "Or upload a <code>localStorage.json</code> file with caption <code>/settoken</code>.",
-                parse_mode=ParseMode.HTML,
-            )
+            await update.message.reply_text("Usage: <code>/settoken USER_TOKEN</code> (or upload .json with caption /settoken)", parse_mode=ParseMode.HTML)
             return
         ok = self.ds.update_token(raw)
         try:
             await update.message.delete()
         except Exception:
             pass
-        if not ok:
-            await context.bot.send_message(
-                update.effective_chat.id,
-                "❌ Could not extract <code>userToken</code> from that input. "
-                "Paste the exact output of <code>JSON.parse(localStorage.getItem('userToken')).value</code>.",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-        status = await self._build_status_text()
         await context.bot.send_message(
             update.effective_chat.id,
-            f"✅ <b>USER_TOKEN updated in memory</b> (update Render ENV to persist across restarts).\n\n{status}",
+            "✅ DeepSeek <b>USER_TOKEN</b> updated in memory." if ok else "❌ Could not extract userToken.",
             parse_mode=ParseMode.HTML,
         )
 
@@ -425,24 +528,34 @@ class DeepSeekBotController:
             return await self._reject_unauthorized(update)
         raw = " ".join(context.args).strip()
         if not raw:
-            await update.message.reply_text(
-                "Usage: <code>/setcookies k1=v1; k2=v2</code>\n"
-                "Or upload a <code>cookies.json</code> file with caption <code>/setcookies</code>.",
-                parse_mode=ParseMode.HTML,
-            )
+            await update.message.reply_text("Usage: <code>/setcookies COOKIES</code> (or upload J2TEAM .json with caption /setcookies)", parse_mode=ParseMode.HTML)
             return
-        count = self.ds.update_cookies(raw)
+        cnt = self.ds.update_cookies(raw)
         try:
             await update.message.delete()
         except Exception:
             pass
-        if count == 0:
-            await context.bot.send_message(update.effective_chat.id, "❌ No valid cookies parsed from that input.")
-            return
-        status = await self._build_status_text()
         await context.bot.send_message(
             update.effective_chat.id,
-            f"✅ <b>COOKIES updated in memory</b> ({count} cookies loaded; update Render ENV for restarts).\n\n{status}",
+            f"✅ DeepSeek <b>COOKIES</b> updated ({cnt} cookies)." if cnt else "❌ No valid cookies found.",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_setpplx(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_allowed(update):
+            return await self._reject_unauthorized(update)
+        raw = " ".join(context.args).strip()
+        if not raw:
+            await update.message.reply_text("Usage: <code>/setpplx PERPLEXITY_COOKIES</code> (or upload J2TEAM .json with caption /setpplx)", parse_mode=ParseMode.HTML)
+            return
+        cnt = self.pplx.update_cookies(raw)
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        await context.bot.send_message(
+            update.effective_chat.id,
+            f"✅ <b>PERPLEXITY_COOKIES</b> updated ({cnt} cookies)." if cnt else "❌ No valid Perplexity cookies found.",
             parse_mode=ParseMode.HTML,
         )
 
@@ -456,16 +569,41 @@ class DeepSeekBotController:
         data = query.data or ""
         state = self._get_state(update.effective_user.id)
 
+        if data.startswith("power:"):
+            target = data.split(":", 1)[1]
+            if target == "off":
+                banner = self._set_provider(state, None)
+            elif target == state.active_provider:
+                # Tapping the already-ON provider toggles it OFF
+                banner = self._set_provider(state, None)
+            else:
+                banner = self._set_provider(state, target)
+            try:
+                await query.edit_message_text(
+                    f"⚙️ <b>Dual-AI Control Panel</b>\n{banner}",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._control_keyboard(state),
+                )
+            except BadRequest:
+                pass
+            return
+
         if data.startswith("toggle:"):
             key = data.split(":", 1)[1]
-            if key == "think":
-                state.thinking_enabled = not state.thinking_enabled
-            elif key == "search":
-                state.search_enabled = not state.search_enabled
+            if key == "ds_think":
+                state.ds_thinking = not state.ds_thinking
+            elif key == "ds_search":
+                state.ds_search = not state.ds_search
             elif key == "show_think":
                 state.show_thinking = not state.show_thinking
             elif key == "stream":
                 state.live_stream = not state.live_stream
+            elif key == "pplx_mode":
+                order = ["auto", "pro", "research"]
+                state.pplx_mode = order[(order.index(state.pplx_mode) + 1) % len(order)]
+            elif key == "pplx_source":
+                order = ["web", "academic", "social"]
+                state.pplx_source = order[(order.index(state.pplx_source) + 1) % len(order)]
             try:
                 await query.edit_message_reply_markup(reply_markup=self._control_keyboard(state))
             except BadRequest:
@@ -473,31 +611,25 @@ class DeepSeekBotController:
             return
 
         if data.startswith("sess:"):
-            idx = int(data.split(":", 1)[1])
-            if 0 <= idx < len(state.threads):
-                state.active_thread_idx = idx
-                await query.edit_message_text(
-                    f"✅ Switched to <b>{html.escape(state.threads[idx].title)}</b>",
-                    parse_mode=ParseMode.HTML,
-                )
+            _, prov, idx_str = data.split(":", 2)
+            idx = int(idx_str)
+            if prov == "deepseek" and 0 <= idx < len(state.ds_threads):
+                state.ds_active_idx = idx
+                await query.edit_message_text(f"✅ Active DeepSeek thread: <b>{html.escape(state.ds_threads[idx].title)}</b>", parse_mode=ParseMode.HTML)
+            elif prov == "perplexity" and 0 <= idx < len(state.pplx_threads):
+                state.pplx_active_idx = idx
+                await query.edit_message_text(f"✅ Active Perplexity thread: <b>{html.escape(state.pplx_threads[idx].title)}</b>", parse_mode=ParseMode.HTML)
             return
 
         if data == "action:new":
-            try:
-                sid = await self.ds.create_session()
-                state.threads.append(ChatThread(session_id=sid, title=f"Chat #{len(state.threads)+1}"))
-                state.active_thread_idx = len(state.threads) - 1
-                await context.bot.send_message(
-                    update.effective_chat.id,
-                    f"🆕 Started <b>{state.threads[-1].title}</b>",
-                    parse_mode=ParseMode.HTML,
-                )
-            except DeepSeekError as exc:
-                await context.bot.send_message(update.effective_chat.id, f"❌ {exc}")
+            if state.active_provider is None:
+                await context.bot.send_message(update.effective_chat.id, "⚪ Turn ON DeepSeek or Perplexity first.", reply_markup=self._quick_power_keyboard())
+            else:
+                await self._create_new_chat(update.effective_chat.id, context, state)
         elif data == "action:menu":
             await context.bot.send_message(
                 update.effective_chat.id,
-                "⚙️ <b>DeepSeek Control Panel</b>",
+                f"⚙️ <b>Dual-AI Control Panel</b>\n{self._power_status_line(state)}",
                 parse_mode=ParseMode.HTML,
                 reply_markup=self._control_keyboard(state),
             )
@@ -506,21 +638,22 @@ class DeepSeekBotController:
         elif data == "action:export":
             await self._do_export(update.effective_chat.id, context, state)
         elif data == "action:status":
-            txt = await self._build_status_text()
+            txt = await self._build_status_text(state)
             await context.bot.send_message(update.effective_chat.id, txt, parse_mode=ParseMode.HTML)
         elif data == "action:stop":
             if state.generating and state.cancel_event:
                 state.cancel_event.set()
         elif data == "action:regen":
             if state.generating:
-                await context.bot.send_message(update.effective_chat.id, "⏳ Wait for current response or tap Stop first.")
+                await context.bot.send_message(update.effective_chat.id, "⏳ Wait or tap Stop first.")
                 return
-            if not state.last_prompt:
-                await context.bot.send_message(update.effective_chat.id, "No previous prompt to regenerate.")
+            if state.active_provider is None:
+                await context.bot.send_message(update.effective_chat.id, "⚪ Both AIs are OFF.", reply_markup=self._quick_power_keyboard())
                 return
-            await self._run_generation(update.effective_chat.id, context, state, state.last_prompt, state.last_file_ids)
+            if state.last_prompt:
+                await self._run_generation(update.effective_chat.id, context, state, state.last_prompt, state.last_file_ids)
 
-    # ---- Messages (Text, Photos, Documents, JSON credential files) ----
+    # ---- Messages ----
 
     async def on_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
@@ -530,46 +663,51 @@ class DeepSeekBotController:
             return
 
         caption = (msg.caption or "").strip()
-        # Handle .json credential upload with /settoken or /setcookies caption
-        if msg.document and caption.lower().startswith(("/settoken", "/setcookies")):
+        # Support .json file uploads for /settoken, /setcookies, /setpplx
+        if msg.document and caption.lower().startswith(("/settoken", "/setcookies", "/setpplx")):
             tg_file = await context.bot.get_file(msg.document.file_id)
             raw_text = bytes(await tg_file.download_as_bytearray()).decode("utf-8", errors="ignore")
             try:
                 await msg.delete()
             except Exception:
                 pass
-            if caption.lower().startswith("/settoken"):
+            cmd = caption.lower().split()[0]
+            if cmd == "/settoken":
                 ok = self.ds.update_token(raw_text)
-                if not ok:
-                    await context.bot.send_message(
-                        update.effective_chat.id,
-                        "❌ That file did not contain a <code>userToken</code> key! "
-                        "Make sure you exported <code>userToken</code> from localStorage.",
-                        parse_mode=ParseMode.HTML,
-                    )
-                    return
-                status = await self._build_status_text()
-                await context.bot.send_message(update.effective_chat.id, f"✅ <b>USER_TOKEN loaded from file!</b>\n\n{status}", parse_mode=ParseMode.HTML)
-            else:
+                reply = "✅ DeepSeek USER_TOKEN loaded from file!" if ok else "❌ userToken not found in that file."
+            elif cmd == "/setcookies":
                 cnt = self.ds.update_cookies(raw_text)
-                status = await self._build_status_text()
-                await context.bot.send_message(update.effective_chat.id, f"✅ <b>{cnt} COOKIES loaded from file!</b>\n\n{status}", parse_mode=ParseMode.HTML)
+                reply = f"✅ {cnt} DeepSeek cookies loaded from file!" if cnt else "❌ No cookies found in file."
+            else:
+                cnt = self.pplx.update_cookies(raw_text)
+                reply = f"✅ {cnt} Perplexity cookies loaded from file!" if cnt else "❌ No Perplexity cookies found in file."
+            await context.bot.send_message(update.effective_chat.id, reply)
             return
 
         state = self._get_state(update.effective_user.id)
+
+        # CRITICAL: Enforce default-OFF behavior!
+        if state.active_provider is None:
+            await msg.reply_text(
+                "⚪ <b>Dono AIs abhi OFF hain.</b>\nKisi ek ko ON karo (ek time pe sirf ek hi ON hoga):",
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._quick_power_keyboard(),
+            )
+            return
+
         if state.generating:
-            await msg.reply_text("⏳ Previous response still generating. Tap <b>Stop</b> or send /stop.", parse_mode=ParseMode.HTML)
+            await msg.reply_text("⏳ Previous response generating. Tap <b>Stop</b> or send /stop.", parse_mode=ParseMode.HTML)
             return
 
         prompt = (msg.text or caption).strip()
         ref_file_ids: List[str] = []
 
         if msg.document or msg.photo:
-            status_msg = await msg.reply_text("📎 Uploading file to DeepSeek...")
+            status_msg = await msg.reply_text("📎 Processing attachment...")
             try:
                 if msg.document:
                     tg_file = await context.bot.get_file(msg.document.file_id)
-                    filename = msg.document.file_name or "document.bin"
+                    filename = msg.document.file_name or "file.bin"
                     mime = msg.document.mime_type or "application/octet-stream"
                 else:
                     tg_file = await context.bot.get_file(msg.photo[-1].file_id)
@@ -577,20 +715,30 @@ class DeepSeekBotController:
                     mime = "image/jpeg"
 
                 file_bytes = bytes(await tg_file.download_as_bytearray())
-                try:
-                    fid = await self.ds.upload_file(filename, file_bytes, mime)
-                    ref_file_ids.append(fid)
-                    await status_msg.delete()
-                except Exception as upload_exc:
-                    if mime.startswith("text/") or filename.endswith((".py", ".js", ".ts", ".json", ".md", ".txt", ".csv", ".html", ".css")):
-                        decoded = file_bytes.decode("utf-8", errors="replace")[:35000]
-                        prompt = f"[Attached file: {filename}]\n```\n{decoded}\n```\n\n{prompt or 'Analyze this file.'}"
+                if state.active_provider == "deepseek":
+                    try:
+                        fid = await self.ds.upload_file(filename, file_bytes, mime)
+                        ref_file_ids.append(fid)
+                        await status_msg.delete()
+                    except Exception:
+                        if mime.startswith("text/") or filename.endswith((".py", ".js", ".ts", ".json", ".md", ".txt", ".csv", ".html")):
+                            decoded = file_bytes.decode("utf-8", errors="replace")[:35000]
+                            prompt = f"[File: {filename}]\n```\n{decoded}\n```\n\n{prompt or 'Analyze this file.'}"
+                            await status_msg.delete()
+                        else:
+                            await status_msg.edit_text("❌ DeepSeek file upload failed.")
+                            return
+                else:
+                    # Perplexity text/code inline support
+                    if mime.startswith("text/") or filename.endswith((".py", ".js", ".ts", ".json", ".md", ".txt", ".csv", ".html")):
+                        decoded = file_bytes.decode("utf-8", errors="replace")[:25000]
+                        prompt = f"[File: {filename}]\n```\n{decoded}\n```\n\n{prompt or 'Analyze this file.'}"
                         await status_msg.delete()
                     else:
-                        await status_msg.edit_text(f"❌ File upload failed: {upload_exc}")
+                        await status_msg.edit_text("ℹ️ Binary/image uploads are supported on DeepSeek. Switch to /deepseek for images/PDFs.")
                         return
             except Exception as exc:
-                await status_msg.edit_text(f"❌ Could not read attachment: {exc}")
+                await status_msg.edit_text(f"❌ Attachment error: {exc}")
                 return
 
         if not prompt and ref_file_ids:
@@ -608,21 +756,27 @@ class DeepSeekBotController:
         prompt: str,
         ref_file_ids: List[str],
     ) -> None:
+        provider = state.active_provider
         state.generating = True
         state.cancel_event = asyncio.Event()
         state.last_prompt = prompt
         state.last_file_ids = list(ref_file_ids)
 
-        mode_badges = []
-        if state.thinking_enabled:
-            mode_badges.append("🧠 DeepThink")
-        if state.search_enabled:
-            mode_badges.append("🌐 Search")
-        badge_str = " • ".join(mode_badges) or "⚡ Fast"
+        if provider == "deepseek":
+            badges = ["DeepSeek"]
+            if state.ds_thinking:
+                badges.append("🧠 R1")
+            if state.ds_search:
+                badges.append("🌐 Search")
+            init_text = f"<i>{' • '.join(badges)} — Solving PoW & connecting...</i>"
+        else:
+            mode_lbl = PPLX_MODES[state.pplx_mode][2]
+            src_lbl = PPLX_SOURCES[state.pplx_source][1]
+            init_text = f"<i>Perplexity • {mode_lbl} • {src_lbl} — Searching...</i>"
 
         placeholder = await context.bot.send_message(
             chat_id,
-            f"<i>{badge_str} — Solving PoW & connecting...</i>",
+            init_text,
             parse_mode=ParseMode.HTML,
             reply_markup=self._action_keyboard(generating=True),
         )
@@ -637,20 +791,37 @@ class DeepSeekBotController:
 
         try:
             thread = await self._ensure_thread(state)
-            if thread.title.startswith("Chat #") and not thread.history:
+            if not thread.history:
                 thread.title = prompt.replace("\n", " ")[:28].strip() or thread.title
 
-            async for delta in self.ds.stream_chat(
-                prompt=prompt,
-                chat_session_id=thread.session_id,
-                parent_message_id=thread.parent_message_id,
-                thinking_enabled=state.thinking_enabled,
-                search_enabled=state.search_enabled,
-                ref_file_ids=ref_file_ids,
-                cancel_event=state.cancel_event,
-            ):
+            if provider == "deepseek":
+                stream = self.ds.stream_chat(
+                    prompt=prompt,
+                    chat_session_id=thread.session_id,
+                    parent_message_id=thread.parent_message_id,
+                    thinking_enabled=state.ds_thinking,
+                    search_enabled=state.ds_search,
+                    ref_file_ids=ref_file_ids,
+                    cancel_event=state.cancel_event,
+                )
+            else:
+                stream = self.pplx.stream_ask(
+                    prompt=prompt,
+                    mode_key=state.pplx_mode,
+                    source_key=state.pplx_source,
+                    last_backend_uuid=thread.session_id or None,
+                    read_write_token=thread.read_write_token,
+                    cancel_event=state.cancel_event,
+                )
+
+            async for delta in stream:
                 if delta.kind == "meta" and delta.message_id is not None:
-                    thread.parent_message_id = delta.message_id
+                    if provider == "deepseek":
+                        thread.parent_message_id = int(delta.message_id)
+                    else:
+                        thread.session_id = str(delta.message_id)
+                        if delta.extra_meta.get("read_write_token"):
+                            thread.read_write_token = str(delta.extra_meta["read_write_token"])
                 elif delta.kind == "thinking":
                     thinking_buf.append(delta.text)
                 elif delta.kind == "content":
@@ -661,7 +832,10 @@ class DeepSeekBotController:
                             seen_urls.add(r["url"])
                             search_refs.append(r)
                 elif delta.kind == "done" and delta.message_id is not None:
-                    thread.parent_message_id = delta.message_id
+                    if provider == "deepseek":
+                        thread.parent_message_id = int(delta.message_id)
+                    else:
+                        thread.session_id = str(delta.message_id)
 
                 now = time.monotonic()
                 if state.live_stream and (now - last_edit) >= STREAM_EDIT_INTERVAL:
@@ -684,26 +858,25 @@ class DeepSeekBotController:
             full_thinking = "".join(thinking_buf).strip()
             full_content = "".join(content_buf).strip()
             if not full_content and full_thinking:
-                full_content = full_thinking
-                full_thinking = ""
+                full_content, full_thinking = full_thinking, ""
             if not full_content:
-                full_content = "⚠️ Empty response received from DeepSeek."
+                full_content = f"⚠️ Empty response received from {provider.title()}."
 
             thread.history.append(("user", prompt))
             thread.history.append(("assistant", full_content))
-
             await self._deliver_final(placeholder, chat_id, context, state, full_thinking, full_content, search_refs)
 
-        except DeepSeekError as exc:
-            err_html = f"❌ <b>DeepSeek Error:</b>\n<code>{html.escape(str(exc))}</code>"
+        except AIProviderError as exc:
+            hint = "/settoken / /setcookies" if provider == "deepseek" else "/setpplx"
+            err_html = f"❌ <b>{provider.title()} Error:</b>\n<code>{html.escape(str(exc))}</code>"
             if exc.auth_expired:
-                err_html += "\n\n💡 Run <code>/status</code> to see exact token/cookie diagnostics, or refresh via <code>/settoken</code> / <code>/setcookies</code>."
+                err_html += f"\n\n💡 Check <code>/status</code> or refresh via <code>{hint}</code>."
             try:
                 await placeholder.edit_text(err_html, parse_mode=ParseMode.HTML)
             except TelegramError:
                 await context.bot.send_message(chat_id, str(exc))
         except Exception as exc:
-            logger.exception("Unexpected error during generation")
+            logger.exception("Generation error")
             try:
                 await placeholder.edit_text(f"❌ <b>Unexpected Error:</b> <code>{html.escape(str(exc))}</code>", parse_mode=ParseMode.HTML)
             except TelegramError:
@@ -715,10 +888,9 @@ class DeepSeekBotController:
     def _format_live_preview(self, thinking: str, content: str, search_count: int) -> str:
         parts: List[str] = []
         if search_count:
-            parts.append(f"🌐 <i>Searched {search_count} sources...</i>")
+            parts.append(f"🌐 <i>Reading {search_count} sources...</i>")
         if thinking and not content:
-            snippet = html.escape(thinking[-1200:])
-            parts.append(f"🧠 <b>Thinking...</b>\n<blockquote>{snippet}</blockquote>")
+            parts.append(f"🧠 <b>Thinking...</b>\n<blockquote>{html.escape(thinking[-1200:])}</blockquote>")
         elif content:
             if thinking:
                 parts.append(f"🧠 <i>Thought ({len(thinking)} chars)</i>")
@@ -737,8 +909,8 @@ class DeepSeekBotController:
     ) -> None:
         header_block = ""
         if thinking and state.show_thinking:
-            t_escaped = html.escape(thinking[:1800] + ("..." if len(thinking) > 1800 else ""))
-            header_block = f"<blockquote expandable>🧠 <b>DeepThink Reasoning</b>\n{t_escaped}</blockquote>\n\n"
+            t_esc = html.escape(thinking[:1800] + ("..." if len(thinking) > 1800 else ""))
+            header_block = f"<blockquote expandable>🧠 <b>Reasoning</b>\n{t_esc}</blockquote>\n\n"
 
         footer_block = ""
         if search_refs:
@@ -749,10 +921,8 @@ class DeepSeekBotController:
         kb = self._action_keyboard(generating=False)
 
         for idx, chunk in enumerate(chunks):
-            is_first = idx == 0
-            is_last = idx == len(chunks) - 1
-            body_html = md_to_tg_html(chunk)
-            rendered = f"{header_block if is_first else ''}{body_html}{footer_block if is_last else ''}"
+            is_first, is_last = idx == 0, idx == len(chunks) - 1
+            rendered = f"{header_block if is_first else ''}{md_to_tg_html(chunk)}{footer_block if is_last else ''}"
             if len(rendered) > 4090:
                 rendered = html.escape(chunk)[:4000]
 
@@ -780,31 +950,37 @@ class DeepSeekBotController:
 
 
 # ---------------------------------------------------------------------------
-# Application Factory
+# Bot Commands & Registration
 # ---------------------------------------------------------------------------
 
-
 BOT_COMMANDS = [
-    BotCommand("start", "Launch DeepSeek Pro Bot"),
-    BotCommand("menu", "Interactive Settings Panel"),
-    BotCommand("new", "Start a new DeepSeek chat"),
-    BotCommand("think", "Toggle DeepThink (R1) mode"),
-    BotCommand("search", "Toggle Web Search mode"),
-    BotCommand("sessions", "Switch active chat threads"),
+    BotCommand("start", "Launch Dual-AI Bot (Default OFF)"),
+    BotCommand("menu", "Power Switch & AI Settings"),
+    BotCommand("deepseek", "Turn ON DeepSeek (Perplexity OFF)"),
+    BotCommand("perplexity", "Turn ON Perplexity (DeepSeek OFF)"),
+    BotCommand("off", "Turn BOTH AIs OFF"),
+    BotCommand("new", "Start fresh chat in active AI"),
+    BotCommand("think", "Toggle DeepSeek R1 DeepThink"),
+    BotCommand("search", "Toggle DeepSeek Web Search"),
+    BotCommand("sessions", "Switch chat threads"),
     BotCommand("stop", "Stop current generation"),
-    BotCommand("export", "Export current chat as .md"),
-    BotCommand("status", "Check Auth, Token/Cookie & Cron status"),
-    BotCommand("settoken", "Hot-update USER_TOKEN"),
-    BotCommand("setcookies", "Hot-update COOKIES"),
+    BotCommand("export", "Export active chat as .md"),
+    BotCommand("status", "Check DeepSeek + Perplexity Auth & Cron"),
+    BotCommand("settoken", "Hot-update DeepSeek USER_TOKEN"),
+    BotCommand("setcookies", "Hot-update DeepSeek COOKIES"),
+    BotCommand("setpplx", "Hot-update PERPLEXITY_COOKIES"),
     BotCommand("help", "Show all commands"),
 ]
 
 
-def register_handlers(app: Application, controller: DeepSeekBotController) -> None:
+def register_handlers(app: Application, controller: DualAIBotController) -> None:
     app.add_handler(CommandHandler("start", controller.cmd_start))
     app.add_handler(CommandHandler("help", controller.cmd_help))
     app.add_handler(CommandHandler("menu", controller.cmd_menu))
     app.add_handler(CommandHandler("settings", controller.cmd_menu))
+    app.add_handler(CommandHandler("deepseek", controller.cmd_deepseek))
+    app.add_handler(CommandHandler("perplexity", controller.cmd_perplexity))
+    app.add_handler(CommandHandler("off", controller.cmd_off))
     app.add_handler(CommandHandler("new", controller.cmd_new))
     app.add_handler(CommandHandler("clear", controller.cmd_new))
     app.add_handler(CommandHandler("think", controller.cmd_think))
@@ -815,5 +991,6 @@ def register_handlers(app: Application, controller: DeepSeekBotController) -> No
     app.add_handler(CommandHandler("status", controller.cmd_status))
     app.add_handler(CommandHandler("settoken", controller.cmd_settoken))
     app.add_handler(CommandHandler("setcookies", controller.cmd_setcookies))
+    app.add_handler(CommandHandler("setpplx", controller.cmd_setpplx))
     app.add_handler(CallbackQueryHandler(controller.on_callback))
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND, controller.on_message))

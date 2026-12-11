@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: deepseek-telegram-bot
+    name: dual-ai-telegram-bot
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
@@ -16,4 +16,6 @@ services:
       - key: USER_TOKEN
         sync: false
       - key: COOKIES
+        sync: false
+      - key: PERPLEXITY_COOKIES
         sync: false

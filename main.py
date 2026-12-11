@@ -1,15 +1,18 @@
 """
-Render Web Service Entrypoint (FastAPI + Telegram Bot + cron-job.org Keep-Alive)
-Required ENV vars:
-  - BOT_TOKEN   : Telegram Bot Token from @BotFather
-  - TG_ID       : Owner Telegram User ID (supports comma-separated IDs)
-  - USER_TOKEN  : DeepSeek userToken (raw token or localStorage JSON)
-  - COOKIES     : DeepSeek cookies (header string or Cookie-Editor JSON)
+Render Web Service Entrypoint (FastAPI + Dual-AI Telegram Bot + cron-job.org Keep-Alive)
+ENV Variables:
+  - BOT_TOKEN           : Telegram Bot Token from @BotFather
+  - TG_ID               : Owner Telegram User ID (comma-separated supported)
+  - USER_TOKEN          : DeepSeek userToken (raw or localStorage JSON)
+  - COOKIES             : DeepSeek cookies (J2TEAM JSON, Cookie-Editor array, or header string)
+  - PERPLEXITY_COOKIES  : Perplexity cookies (J2TEAM JSON, Cookie-Editor array, header string, or raw session token)
+
+Boot Safety:
+  - Both DeepSeek and Perplexity start OFF by default; zero AI network calls occur on boot or /ping.
 """
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import os
@@ -22,8 +25,8 @@ from fastapi.responses import JSONResponse
 from telegram import Update
 from telegram.ext import Application
 
-from bot_handlers import BOT_COMMANDS, DeepSeekBotController, register_handlers
-from deepseek_client import DeepSeekClient
+from ai_clients import DeepSeekClient, PerplexityClient
+from bot_handlers import BOT_COMMANDS, DualAIBotController, register_handlers
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -31,14 +34,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger("main")
 
-# ---------------------------------------------------------------------------
-# Load ENV Variables
-# ---------------------------------------------------------------------------
-
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 TG_ID_RAW = os.getenv("TG_ID", "").strip()
 USER_TOKEN = os.getenv("USER_TOKEN", "").strip()
 COOKIES = os.getenv("COOKIES", "").strip()
+PERPLEXITY_COOKIES = os.getenv("PERPLEXITY_COOKIES", "").strip()
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 USE_POLLING = os.getenv("USE_POLLING", "").strip().lower() in ("1", "true", "yes")
 
@@ -53,10 +53,9 @@ def parse_allowed_ids(raw: str) -> Set[int]:
 
 
 ALLOWED_IDS = parse_allowed_ids(TG_ID_RAW)
-WEBHOOK_SECRET = hashlib.sha256(f"ds-tg:{BOT_TOKEN}".encode("utf-8")).hexdigest()[:28] if BOT_TOKEN else "disabled"
+WEBHOOK_SECRET = hashlib.sha256(f"dual-ai-tg:{BOT_TOKEN}".encode("utf-8")).hexdigest()[:28] if BOT_TOKEN else "disabled"
 WEBHOOK_PATH = f"/tg-webhook/{WEBHOOK_SECRET}"
 
-# Runtime telemetry for /ping & /status
 BOOT_TIME = time.time()
 CRON_STATS = {"pings": 0, "last_ping_ts": 0.0}
 
@@ -75,12 +74,14 @@ def get_runtime_stats() -> Dict[str, object]:
     }
 
 
-# ---------------------------------------------------------------------------
-# Initialize DeepSeek Client & Telegram Application
-# ---------------------------------------------------------------------------
-
 ds_client = DeepSeekClient(user_token=USER_TOKEN, cookies_raw=COOKIES)
-controller = DeepSeekBotController(ds_client=ds_client, allowed_ids=ALLOWED_IDS, stats_provider=get_runtime_stats)
+pplx_client = PerplexityClient(cookies_raw=PERPLEXITY_COOKIES)
+controller = DualAIBotController(
+    ds_client=ds_client,
+    pplx_client=pplx_client,
+    allowed_ids=ALLOWED_IDS,
+    stats_provider=get_runtime_stats,
+)
 tg_app: Application | None = None
 
 
@@ -97,29 +98,23 @@ async def lifespan(app: FastAPI):
     await tg_app.initialize()
     await tg_app.start()
 
-    # Auto-sync Telegram slash commands on Render boot
     try:
         await tg_app.bot.set_my_commands(BOT_COMMANDS)
-        logger.info("Synced %d Telegram bot commands.", len(BOT_COMMANDS))
+        logger.info("Synced %d Telegram bot commands (Both AIs default OFF).", len(BOT_COMMANDS))
     except Exception as exc:
         logger.warning("Could not sync bot commands: %s", exc)
 
-    # Warm up DeepSeek PoW WASM module in background
-    asyncio.create_task(ds_client.warmup())
-
-    # Webhook mode on Render (zero 409 conflicts) OR Polling fallback for local dev
     if RENDER_EXTERNAL_URL and not USE_POLLING:
-        webhook_url = f"{RENDER_EXTERNAL_URL}{WEBHOOK_PATH}"
-        await tg_app.bot.set_webhook(url=webhook_url, drop_pending_updates=True)
+        await tg_app.bot.set_webhook(url=f"{RENDER_EXTERNAL_URL}{WEBHOOK_PATH}", drop_pending_updates=True)
         logger.info("Telegram Webhook active at %s/tg-webhook/<redacted>", RENDER_EXTERNAL_URL)
     else:
         await tg_app.bot.delete_webhook(drop_pending_updates=True)
         await tg_app.updater.start_polling(drop_pending_updates=True)
-        logger.info("Telegram Polling mode active (no RENDER_EXTERNAL_URL detected).")
+        logger.info("Telegram Polling mode active.")
 
     yield
 
-    logger.info("Shutting down bot and DeepSeek client...")
+    logger.info("Shutting down Dual-AI Bot...")
     try:
         if tg_app.updater and tg_app.updater.running:
             await tg_app.updater.stop()
@@ -128,21 +123,17 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     await ds_client.close()
+    await pplx_client.close()
 
 
-app = FastAPI(title="DeepSeek Telegram Bot", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-
-
-# ---------------------------------------------------------------------------
-# Health & cron-job.org Keep-Alive Endpoints (Supports GET & HEAD)
-# ---------------------------------------------------------------------------
+app = FastAPI(title="Dual-AI Telegram Bot", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
 @app.api_route("/", methods=["GET", "HEAD"])
 async def root_check(request: Request):
     if request.method == "HEAD":
         return Response(status_code=200)
-    return JSONResponse({"status": "ok", "service": "deepseek-tg-bot", **get_runtime_stats()})
+    return JSONResponse({"status": "ok", "service": "dual-ai-tg-bot", "default_ai_state": "OFF", **get_runtime_stats()})
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -156,16 +147,11 @@ async def cron_keepalive(request: Request):
         {
             "ok": True,
             "mode": "webhook" if (RENDER_EXTERNAL_URL and not USE_POLLING) else "polling",
-            "token_configured": bool(ds_client.user_token),
-            "cookies_count": len(ds_client.cookies),
+            "deepseek_configured": bool(ds_client.user_token),
+            "perplexity_configured": bool(pplx_client.diagnostics()["configured"]),
             **get_runtime_stats(),
         }
     )
-
-
-# ---------------------------------------------------------------------------
-# Telegram Webhook Receiver
-# ---------------------------------------------------------------------------
 
 
 @app.post(WEBHOOK_PATH)
@@ -184,5 +170,4 @@ async def telegram_webhook(request: Request):
 if __name__ == "__main__":
     import uvicorn
 
-    port = int(os.getenv("PORT", "10000"))
-    uvicorn.run("main:app", host="0.0.0.0", port=port, log_level="info")
+    uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "10000")), log_level="info")
