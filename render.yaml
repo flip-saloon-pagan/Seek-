@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: dual-ai-telegram-bot
+    name: deepseek-qwen-telegram-bot
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
@@ -17,5 +17,5 @@ services:
         sync: false
       - key: COOKIES
         sync: false
-      - key: PERPLEXITY_COOKIES
+      - key: QWEN_COOKIES
         sync: false

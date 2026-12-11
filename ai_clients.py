@@ -1,10 +1,11 @@
 """
-Unified Stealth AI Clients: DeepSeek Web API + Perplexity Web API
+Unified Stealth AI Clients: DeepSeek Web API + Qwen Chat Web API (chat.qwen.ai)
 - Zero idle/startup calls (clients initialize lazily only when turned ON by user)
 - Supports J2TEAM Cookies JSON ({"url": "...", "cookies": [...]}), Cookie-Editor JSON array,
-  raw Cookie header strings, localStorage JSON dumps, and raw session tokens
+  raw Cookie header strings, localStorage JSON dumps, and raw session/JWT tokens
 - DeepSeek: curl_cffi Chrome TLS + WASM/Python DeepSeekHashV1 PoW + R1 DeepThink + Search + File Upload
-- Perplexity: curl_cffi Chrome TLS + __Secure-next-auth.session-token + Auto/Pro/Deep Research + Citations
+- Qwen Chat: curl_cffi Chrome TLS + auto JWT token extraction from QWEN_COOKIES + auto model discovery
+  + v2 chat sessions + Thinking phase + Web Search citations + multi-turn parent_id chaining
 """
 
 from __future__ import annotations
@@ -34,10 +35,10 @@ DEEPSEEK_API_BASE = f"{DEEPSEEK_ORIGIN}/api/v0"
 DEFAULT_WASM_URL = "https://fe-static.deepseek.com/chat/static/sha3_wasm_bg.7b9ca65ddd.wasm"
 WASM_CACHE_PATH = Path("/tmp/sha3_wasm_bg.wasm")
 
-# Perplexity constants
-PPLX_ORIGIN = "https://www.perplexity.ai"
-PPLX_ASK_URL = f"{PPLX_ORIGIN}/rest/sse/perplexity_ask"
-PPLX_SESSION_URL = f"{PPLX_ORIGIN}/api/auth/session"
+# Qwen Chat constants
+QWEN_ORIGIN = "https://chat.qwen.ai"
+QWEN_API_BASE = f"{QWEN_ORIGIN}/api"
+QWEN_DEFAULT_MODELS = ("qwen3.5-plus", "qwen3.5-flash", "qwen3-max", "qwen-max-latest")
 
 # ---------------------------------------------------------------------------
 # Shared Errors & Stream Delta
@@ -138,7 +139,7 @@ def parse_cookies(raw: str, raw_token_cookie_name: Optional[str] = None) -> Dict
       - Cookie-Editor JSON array: [{...}, ...]
       - Flat JSON object: {"name": "value", ...}
       - Cookie header string: "k1=v1; k2=v2"
-      - Raw single session token (if raw_token_cookie_name is given and input has no '=' or JSON)
+      - Raw single token string (mapped to raw_token_cookie_name)
     """
     raw = (raw or "").strip()
     if not raw:
@@ -733,51 +734,43 @@ class DeepSeekClient:
 
 
 # ---------------------------------------------------------------------------
-# 2. Perplexity Stealth Web Client (Cookie-Based)
+# 2. Qwen Chat Stealth Web Client (chat.qwen.ai v2 API)
 # ---------------------------------------------------------------------------
 
-PPLX_MODES = {
-    "auto": ("concise", "turbo", "⚡ Auto"),
-    "pro": ("copilot", "pplx_pro", "🧠 Pro Search"),
-    "research": ("deep_research", "pplx_alpha", "🔬 Deep Research"),
-}
 
-PPLX_SOURCES = {
-    "web": (["web"], "🌐 Web"),
-    "academic": (["scholar"], "🎓 Academic"),
-    "social": (["social"], "💬 Social"),
-}
-
-
-class PerplexityClient:
+class QwenClient:
     def __init__(self, cookies_raw: str) -> None:
-        self.cookies: Dict[str, str] = parse_cookies(cookies_raw, raw_token_cookie_name="__Secure-next-auth.session-token")
+        self.cookies: Dict[str, str] = parse_cookies(cookies_raw, raw_token_cookie_name="token")
         self._session: Optional[AsyncSession] = None
         self._impersonate: str = IMPERSONATE_PROFILES[0]
         self._req_count: int = 0
+        self.available_models: List[str] = list(QWEN_DEFAULT_MODELS)
+        self._models_discovered: bool = False
 
-    def _session_token(self) -> str:
+    def _auth_token(self) -> str:
         return (
-            self.cookies.get("__Secure-next-auth.session-token")
-            or self.cookies.get("next-auth.session-token")
+            self.cookies.get("token")
+            or self.cookies.get("access_token")
+            or self.cookies.get("login_tongyi_ticket")
             or ""
         )
 
     def diagnostics(self) -> Dict[str, Any]:
-        st = self._session_token()
+        tok = self._auth_token()
         return {
-            "configured": bool(st),
-            "token_preview": f"{st[:6]}...{st[-4:]}" if len(st) > 12 else ("(missing)" if not st else "***"),
+            "configured": bool(tok),
+            "token_preview": f"{tok[:6]}...{tok[-4:]}" if len(tok) > 12 else ("(missing)" if not tok else "***"),
             "cookies_count": len(self.cookies),
-            "has_session_cookie": bool(st),
-            "has_cf": "cf_clearance" in self.cookies or "__cf_bm" in self.cookies,
+            "has_token": bool(tok),
             "requests": self._req_count,
+            "models_count": len(self.available_models),
         }
 
     def update_cookies(self, raw: str) -> int:
-        parsed = parse_cookies(raw, raw_token_cookie_name="__Secure-next-auth.session-token")
+        parsed = parse_cookies(raw, raw_token_cookie_name="token")
         if parsed:
             self.cookies = parsed
+            self._models_discovered = False
         return len(parsed)
 
     async def _get_session(self) -> AsyncSession:
@@ -814,126 +807,176 @@ class PerplexityClient:
         h = {
             "Accept": "*/*",
             "Accept-Language": "en-US,en;q=0.9",
-            "Origin": PPLX_ORIGIN,
-            "Referer": f"{PPLX_ORIGIN}/",
+            "Origin": QWEN_ORIGIN,
+            "Referer": f"{QWEN_ORIGIN}/",
+            "X-Request-Id": str(uuid.uuid4()),
+            "Source": "web",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
         }
+        tok = self._auth_token()
+        if tok:
+            h["Authorization"] = f"Bearer {tok}"
         if self.cookies:
             h["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items() if k and v is not None)
         if extra:
             h.update(extra)
         return h
 
+    def _check_http(self, code: int, text: str) -> None:
+        if code in (401, 403):
+            if "rgv587" in text.lower() or "baxia" in text.lower() or "captcha" in text.lower():
+                raise AIProviderError("Qwen WAF/Captcha triggered. Refresh QWEN_COOKIES via /setqwen.", code=code, auth_expired=True)
+            raise AIProviderError(f"Qwen Auth expired/blocked (HTTP {code}). Refresh via /setqwen.", code=code, auth_expired=True)
+        if code == 429:
+            raise AIProviderError("Qwen rate limit (429). Wait a few seconds and retry.", code=429)
+        if code >= 500:
+            raise AIProviderError(f"Qwen server busy (HTTP {code}).", code=code)
+
+    async def discover_models(self) -> List[str]:
+        if self._models_discovered:
+            return self.available_models
+        try:
+            session = await self._get_session()
+            resp = await session.get(f"{QWEN_API_BASE}/models", headers=self._headers(), timeout=20)
+            self._absorb_cookies(resp)
+            if resp.status_code == 200:
+                data = resp.json()
+                raw_list = data.get("data") if isinstance(data, dict) else data
+                if isinstance(raw_list, list):
+                    found = []
+                    for item in raw_list:
+                        if isinstance(item, dict) and item.get("id"):
+                            mid = str(item["id"])
+                            if any(k in mid.lower() for k in ("qwen", "qwq")) and "image" not in mid.lower():
+                                found.append(mid)
+                    if found:
+                        self.available_models = found[:8]
+                        self._models_discovered = True
+        except Exception as exc:
+            logger.debug("Qwen model discovery skipped: %s", exc)
+        return self.available_models
+
     async def verify_auth(self) -> Dict[str, Any]:
-        if not self._session_token():
+        if not self._auth_token():
             raise AIProviderError(
-                "PERPLEXITY_COOKIES missing '__Secure-next-auth.session-token'. Export from perplexity.ai via J2TEAM Cookies.",
+                "QWEN_COOKIES missing 'token' cookie. Export cookies from chat.qwen.ai via J2TEAM and send /setqwen.",
                 auth_expired=True,
             )
         session = await self._get_session()
-        resp = await session.get(PPLX_SESSION_URL, headers=self._headers({"Accept": "application/json"}), timeout=20)
+        resp = await session.get(f"{QWEN_API_BASE}/v1/auths/", headers=self._headers(), timeout=20)
         self._absorb_cookies(resp)
-        if resp.status_code in (401, 403):
-            raise AIProviderError(
-                f"Perplexity blocked/expired (HTTP {resp.status_code}). Refresh PERPLEXITY_COOKIES via /setpplx.",
-                code=resp.status_code,
-                auth_expired=True,
-            )
-        if resp.status_code != 200:
-            raise AIProviderError(f"Perplexity session check HTTP {resp.status_code}", code=resp.status_code)
-        try:
-            data = resp.json()
-        except Exception:
-            raise AIProviderError("Perplexity returned non-JSON (Cloudflare challenge). Refresh PERPLEXITY_COOKIES.", auth_expired=True)
-        user = data.get("user") if isinstance(data, dict) else None
-        if not user:
-            raise AIProviderError("Perplexity session expired (not logged in). Re-export PERPLEXITY_COOKIES.", auth_expired=True)
+        self._check_http(resp.status_code, resp.text)
+        data = resp.json()
+        if not isinstance(data, dict) or not (data.get("id") or data.get("email") or data.get("name")):
+            raise AIProviderError(f"Qwen session invalid: {str(data)[:160]}", auth_expired=True)
+        await self.discover_models()
         return {
             "ok": True,
-            "account": user.get("email") or user.get("name") or "Verified Account",
+            "account": data.get("email") or data.get("name") or "Verified Qwen",
             "impersonate": self._impersonate,
+            "default_model": self.available_models[0],
         }
 
-    async def stream_ask(
+    async def create_session(self, model: str) -> str:
+        if not self._auth_token():
+            raise AIProviderError("QWEN_COOKIES not set. Add in Render ENV or send /setqwen.", auth_expired=True)
+        session = await self._get_session()
+        payload = {
+            "title": "New Chat",
+            "models": [model],
+            "chat_mode": "normal",
+            "chat_type": "t2t",
+            "timestamp": int(time.time() * 1000),
+        }
+        resp = await session.post(
+            f"{QWEN_API_BASE}/v2/chats/new",
+            headers=self._headers({"Content-Type": "application/json"}),
+            json=payload,
+            timeout=30,
+        )
+        self._absorb_cookies(resp)
+        self._check_http(resp.status_code, resp.text)
+        data = resp.json()
+        cid = (data.get("data") or {}).get("id") or data.get("id")
+        if not cid:
+            raise AIProviderError(f"Could not create Qwen chat session: {data}")
+        return str(cid)
+
+    async def stream_chat(
         self,
         prompt: str,
-        mode_key: str = "auto",
-        source_key: str = "web",
-        last_backend_uuid: Optional[str] = None,
-        read_write_token: str = "",
+        chat_id: str,
+        model: str,
+        parent_id: Optional[str] = None,
+        thinking_enabled: bool = True,
+        search_enabled: bool = False,
         cancel_event: Optional[asyncio.Event] = None,
     ) -> AsyncGenerator[StreamDelta, None]:
-        if not self._session_token():
-            raise AIProviderError("PERPLEXITY_COOKIES not set. Add it in Render ENV or send /setpplx.", auth_expired=True)
+        if not self._auth_token():
+            raise AIProviderError("QWEN_COOKIES not set. Add in Render ENV or send /setqwen.", auth_expired=True)
 
-        mode_val, model_pref, _ = PPLX_MODES.get(mode_key, PPLX_MODES["auto"])
-        sources_list, _ = PPLX_SOURCES.get(source_key, PPLX_SOURCES["web"])
         self._req_count += 1
+        now_sec = int(time.time())
+        chat_type = "search" if search_enabled else "t2t"
+        msg_fid = str(uuid.uuid4())
 
-        visitor_id = self.cookies.get("pplx.visitor-id") or str(uuid.uuid4())
         payload: Dict[str, Any] = {
-            "params": {
-                "attachments": [],
-                "language": "en-US",
-                "timezone": "Asia/Kolkata",
-                "search_focus": "internet",
-                "sources": sources_list,
-                "search_recency_filter": None,
-                "frontend_uuid": str(uuid.uuid4()),
-                "mode": mode_val,
-                "model_preference": model_pref,
-                "is_related_query": False,
-                "is_sponsored": False,
-                "visitor_id": visitor_id,
-                "frontend_context_uuid": str(uuid.uuid4()),
-                "prompt_source": "user",
-                "query_source": "followup" if last_backend_uuid else "home",
-                "last_backend_uuid": last_backend_uuid,
-                "read_write_token": read_write_token or "",
-                "is_incognito": False,
-                "use_schematized_api": True,
-                "send_back_text_in_streaming_api": False,
-                "supported_block_use_cases": [
-                    "answer_modes", "media_items", "knowledge_cards", "inline_entity_cards",
-                    "place_widgets", "finance_widgets", "search_result_widgets", "clarification_responses",
-                    "inline_images", "inline_assets", "diff_blocks", "canvas_mode",
-                ],
-                "version": "2.18",
-            },
-            "query_str": prompt,
+            "stream": True,
+            "version": "2.1",
+            "incremental_output": True,
+            "chat_id": chat_id,
+            "chat_mode": "normal",
+            "model": model,
+            "parent_id": parent_id,
+            "messages": [
+                {
+                    "fid": msg_fid,
+                    "parentId": parent_id,
+                    "childrenIds": [],
+                    "role": "user",
+                    "content": prompt,
+                    "user_action": "chat",
+                    "files": [],
+                    "timestamp": now_sec,
+                    "models": [model],
+                    "chat_type": chat_type,
+                    "sub_chat_type": chat_type,
+                    "feature_config": {
+                        "thinking_enabled": bool(thinking_enabled),
+                        "output_schema": "phase",
+                    },
+                    "extra": {},
+                    "parent_id": parent_id,
+                }
+            ],
+            "timestamp": now_sec,
         }
 
-        headers = self._headers(
-            {
-                "Content-Type": "application/json",
-                "Accept": "text/event-stream",
-                "x-request-id": str(uuid.uuid4()),
-            }
-        )
+        headers = self._headers({"Content-Type": "application/json", "Accept": "text/event-stream"})
         session = await self._get_session()
-        resp = await session.post(PPLX_ASK_URL, headers=headers, json=payload, stream=True, timeout=180)
+        resp = await session.post(
+            f"{QWEN_API_BASE}/v2/chat/completions",
+            params={"chat_id": chat_id},
+            headers=headers,
+            json=payload,
+            stream=True,
+            timeout=180,
+        )
         try:
             self._absorb_cookies(resp)
-            if resp.status_code in (401, 403):
-                raise AIProviderError(
-                    f"Perplexity auth/Cloudflare blocked (HTTP {resp.status_code}). Refresh PERPLEXITY_COOKIES via /setpplx.",
-                    code=resp.status_code,
-                    auth_expired=True,
-                )
-            if resp.status_code == 429:
-                raise AIProviderError("Perplexity rate limit or Pro query limit reached (429).", code=429)
             if resp.status_code != 200:
                 body = (await resp.acontent()).decode("utf-8", errors="ignore")
-                raise AIProviderError(f"Perplexity HTTP {resp.status_code}: {body[:250]}", code=resp.status_code)
+                self._check_http(resp.status_code, body)
+                raise AIProviderError(f"Qwen HTTP {resp.status_code}: {body[:250]}", code=resp.status_code)
 
             buf = ""
-            emitted_answer = ""
-            emitted_thinking = ""
-            backend_uuid: Optional[str] = last_backend_uuid
-            rw_token: str = read_write_token
+            response_id: Optional[str] = parent_id
 
             async for chunk in resp.aiter_content():
                 if cancel_event and cancel_event.is_set():
-                    yield StreamDelta(kind="done", message_id=backend_uuid, extra_meta={"read_write_token": rw_token})
+                    yield StreamDelta(kind="done", message_id=response_id)
                     return
                 if not chunk:
                     continue
@@ -941,7 +984,9 @@ class PerplexityClient:
                 while "\n" in buf:
                     line, buf = buf.split("\n", 1)
                     line = line.strip()
-                    if not line or not line.startswith("data:"):
+                    if not line or line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
                         continue
                     raw = line[5:].strip()
                     if not raw or raw == "[DONE]":
@@ -951,88 +996,52 @@ class PerplexityClient:
                     except json.JSONDecodeError:
                         continue
 
-                    if evt.get("backend_uuid"):
-                        backend_uuid = str(evt["backend_uuid"])
-                    if evt.get("read_write_token"):
-                        rw_token = str(evt["read_write_token"])
-                    if backend_uuid:
-                        yield StreamDelta(kind="meta", message_id=backend_uuid, extra_meta={"read_write_token": rw_token})
+                    if not isinstance(evt, dict):
+                        continue
 
-                    # Parse new schematized `blocks` format
-                    ans_text, think_text, refs = self._extract_event_content(evt)
-                    if refs:
-                        yield StreamDelta(kind="search", search_results=refs)
-                    if think_text and len(think_text) > len(emitted_thinking):
-                        delta_t = think_text[len(emitted_thinking) :] if think_text.startswith(emitted_thinking) else think_text
-                        emitted_thinking = think_text
-                        if delta_t:
-                            yield StreamDelta(kind="thinking", text=delta_t)
-                    if ans_text and len(ans_text) > len(emitted_answer):
-                        delta_a = ans_text[len(emitted_answer) :] if ans_text.startswith(emitted_answer) else ans_text
-                        emitted_answer = ans_text
-                        if delta_a:
-                            yield StreamDelta(kind="content", text=delta_a)
+                    # Error inside SSE stream
+                    if evt.get("error"):
+                        err_obj = evt["error"]
+                        err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                        raise AIProviderError(f"Qwen stream error: {err_msg}")
 
-                    if evt.get("final_sse_message") or evt.get("status") == "COMPLETED":
-                        yield StreamDelta(kind="done", message_id=backend_uuid, extra_meta={"read_write_token": rw_token})
-                        return
+                    # Capture response_id for multi-turn parent_id chaining
+                    created = evt.get("response.created")
+                    if isinstance(created, dict) and created.get("response_id"):
+                        response_id = str(created["response_id"])
+                        yield StreamDelta(kind="meta", message_id=response_id)
 
-            yield StreamDelta(kind="done", message_id=backend_uuid, extra_meta={"read_write_token": rw_token})
+                    choices = evt.get("choices")
+                    if isinstance(choices, list):
+                        for ch in choices:
+                            if not isinstance(ch, dict):
+                                continue
+                            delta = ch.get("delta") or {}
+                            phase = str(delta.get("phase") or "").lower()
+                            content = delta.get("content") or ""
+                            reasoning = delta.get("reasoning_content") or ""
+                            extra = delta.get("extra") or {}
+
+                            if isinstance(extra, dict) and isinstance(extra.get("web_search_info"), list):
+                                refs = []
+                                for item in extra["web_search_info"]:
+                                    if isinstance(item, dict) and item.get("url"):
+                                        refs.append({"title": str(item.get("title") or item["url"])[:80], "url": str(item["url"])})
+                                if refs:
+                                    yield StreamDelta(kind="search", search_results=refs)
+
+                            if reasoning:
+                                yield StreamDelta(kind="thinking", text=str(reasoning))
+                            if content:
+                                if phase == "think":
+                                    yield StreamDelta(kind="thinking", text=str(content))
+                                elif phase != "web_search":
+                                    yield StreamDelta(kind="content", text=str(content))
+
+                            if ch.get("finish_reason") == "stop" and phase == "answer":
+                                yield StreamDelta(kind="done", message_id=response_id)
+                                return
+
+            yield StreamDelta(kind="done", message_id=response_id)
         finally:
             await resp.aclose()
-
-    @staticmethod
-    def _extract_event_content(evt: Dict[str, Any]) -> Tuple[str, str, List[Dict[str, str]]]:
-        answer = ""
-        thinking = ""
-        refs: List[Dict[str, str]] = []
-
-        # 1. Schematized blocks array
-        blocks = evt.get("blocks")
-        if isinstance(blocks, list):
-            for blk in blocks:
-                if not isinstance(blk, dict):
-                    continue
-                md_blk = blk.get("markdown_block")
-                if isinstance(md_blk, dict):
-                    if isinstance(md_blk.get("answer"), str) and md_blk["answer"]:
-                        answer = md_blk["answer"]
-                    elif isinstance(md_blk.get("chunks"), list) and md_blk["chunks"]:
-                        answer = "".join(str(c) for c in md_blk["chunks"])
-                plan_blk = blk.get("plan_block") or blk.get("reasoning_block")
-                if isinstance(plan_blk, dict):
-                    steps = plan_blk.get("steps") or []
-                    if isinstance(steps, list):
-                        thinking = "\n".join(str(s.get("thought") or s.get("description") or "") for s in steps if isinstance(s, dict)).strip()
-                web_blk = blk.get("web_result_block")
-                if isinstance(web_blk, dict) and isinstance(web_blk.get("web_results"), list):
-                    for r in web_blk["web_results"]:
-                        if isinstance(r, dict) and r.get("url"):
-                            refs.append({"title": str(r.get("name") or r.get("title") or r["url"])[:80], "url": str(r["url"])})
-
-        # 2. Legacy `text` JSON payload fallback
-        if not answer and isinstance(evt.get("text"), str):
-            try:
-                inner = json.loads(evt["text"])
-                if isinstance(inner, dict):
-                    if isinstance(inner.get("answer"), str):
-                        answer = inner["answer"]
-                    elif isinstance(inner.get("chunks"), list):
-                        answer = "".join(str(c) for c in inner["chunks"])
-                    for r in inner.get("web_results") or []:
-                        if isinstance(r, dict) and r.get("url"):
-                            refs.append({"title": str(r.get("name") or r.get("title") or r["url"])[:80], "url": str(r["url"])})
-                elif isinstance(inner, list):
-                    for step in inner:
-                        if isinstance(step, dict) and step.get("step_type") == "FINAL":
-                            content = step.get("content") or {}
-                            if isinstance(content.get("answer"), str):
-                                try:
-                                    a_json = json.loads(content["answer"])
-                                    answer = a_json.get("answer", "")
-                                except Exception:
-                                    answer = content["answer"]
-            except Exception:
-                pass
-
-        return answer, thinking, refs

@@ -1,12 +1,12 @@
 """
-Unified Dual-AI Telegram Bot Handlers (DeepSeek + Perplexity)
-- DEFAULT OFF ON BOOT: Both DeepSeek and Perplexity start OFF until explicitly turned ON
-- STRICT MUTUAL EXCLUSION: Only ONE provider (DeepSeek OR Perplexity) can be ON at any time
-  * Turning DeepSeek ON automatically turns Perplexity OFF
-  * Turning Perplexity ON automatically turns DeepSeek OFF
+Unified Dual-AI Telegram Bot Handlers (DeepSeek + Qwen Chat)
+- DEFAULT OFF ON BOOT: Both DeepSeek and Qwen start OFF until explicitly turned ON
+- STRICT MUTUAL EXCLUSION: Only ONE provider (DeepSeek OR Qwen) can be ON at any time
+  * Turning DeepSeek ON automatically turns Qwen OFF
+  * Turning Qwen ON automatically turns DeepSeek OFF
   * /off turns both OFF
 - Full live streaming, collapsible reasoning, clickable citations, multi-sessions, export .md,
-  file uploads (DeepSeek), and hot credential updates (/settoken, /setcookies, /setpplx + .json upload)
+  file uploads, and hot credential updates (/settoken, /setcookies, /setqwen + .json upload)
 """
 
 from __future__ import annotations
@@ -32,13 +32,7 @@ from telegram.ext import (
     filters,
 )
 
-from ai_clients import (
-    PPLX_MODES,
-    PPLX_SOURCES,
-    AIProviderError,
-    DeepSeekClient,
-    PerplexityClient,
-)
+from ai_clients import AIProviderError, DeepSeekClient, QwenClient
 
 logger = logging.getLogger("bot_handlers")
 
@@ -53,35 +47,37 @@ STREAM_EDIT_INTERVAL = 1.25
 
 @dataclass
 class ChatThread:
-    provider: str  # "deepseek" | "perplexity"
-    session_id: str  # DeepSeek chat_session_id OR Perplexity backend_uuid
+    provider: str  # "deepseek" | "qwen"
+    session_id: str
     title: str = "New Chat"
-    parent_message_id: Optional[int] = None
-    read_write_token: str = ""
+    parent_message_id: Optional[object] = None  # int for DeepSeek, str for Qwen
     history: List[Tuple[str, str]] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
 
 
 @dataclass
 class UserState:
-    # CRITICAL: None on startup -> BOTH DeepSeek & Perplexity are OFF by default!
-    active_provider: Optional[str] = None  # None | "deepseek" | "perplexity"
+    # CRITICAL: None on startup -> BOTH DeepSeek & Qwen are OFF by default!
+    active_provider: Optional[str] = None  # None | "deepseek" | "qwen"
 
     # DeepSeek toggles
     ds_thinking: bool = True
     ds_search: bool = False
+
+    # Qwen toggles
+    qwen_thinking: bool = True
+    qwen_search: bool = False
+    qwen_model_idx: int = 0
+
+    # Shared UI toggles
     show_thinking: bool = True
     live_stream: bool = True
-
-    # Perplexity toggles
-    pplx_mode: str = "auto"      # "auto" | "pro" | "research"
-    pplx_source: str = "web"     # "web" | "academic" | "social"
 
     # Separate session pools per provider
     ds_threads: List[ChatThread] = field(default_factory=list)
     ds_active_idx: int = 0
-    pplx_threads: List[ChatThread] = field(default_factory=list)
-    pplx_active_idx: int = 0
+    qwen_threads: List[ChatThread] = field(default_factory=list)
+    qwen_active_idx: int = 0
 
     last_prompt: str = ""
     last_file_ids: List[str] = field(default_factory=list)
@@ -154,12 +150,12 @@ class DualAIBotController:
     def __init__(
         self,
         ds_client: DeepSeekClient,
-        pplx_client: PerplexityClient,
+        qwen_client: QwenClient,
         allowed_ids: Set[int],
         stats_provider=None,
     ) -> None:
         self.ds = ds_client
-        self.pplx = pplx_client
+        self.qwen = qwen_client
         self.allowed_ids = allowed_ids
         self.stats_provider = stats_provider
         self.users: Dict[int, UserState] = {}
@@ -175,6 +171,10 @@ class DualAIBotController:
             self.users[user_id] = UserState()
         return self.users[user_id]
 
+    def _current_qwen_model(self, state: UserState) -> str:
+        models = self.qwen.available_models or ["qwen3.5-plus"]
+        return models[state.qwen_model_idx % len(models)]
+
     async def _reject_unauthorized(self, update: Update) -> None:
         if update.message:
             await update.message.reply_text("⛔ Private Bot: Access Denied.")
@@ -184,33 +184,32 @@ class DualAIBotController:
     # ---- Mutual Exclusion Switcher ----
 
     def _set_provider(self, state: UserState, provider: Optional[str]) -> str:
-        """Strictly enables ONLY ONE provider at a time (or turns both OFF)."""
         state.active_provider = provider
         if provider == "deepseek":
-            return "🟢 <b>DeepSeek: ON</b>  |  ⚫ <b>Perplexity: OFF</b>"
-        if provider == "perplexity":
-            return "⚫ <b>DeepSeek: OFF</b>  |  🟢 <b>Perplexity: ON</b>"
-        return "🔴 <b>DeepSeek: OFF</b>  |  🔴 <b>Perplexity: OFF</b>"
-
-    # ---- Keyboards ----
+            return "🟢 <b>DeepSeek: ON</b>  |  ⚫ <b>Qwen: OFF</b>"
+        if provider == "qwen":
+            return "⚫ <b>DeepSeek: OFF</b>  |  🟢 <b>Qwen: ON</b>"
+        return "🔴 <b>DeepSeek: OFF</b>  |  🔴 <b>Qwen: OFF</b>"
 
     def _power_status_line(self, state: UserState) -> str:
         if state.active_provider == "deepseek":
-            return "🟢 <b>Active AI: DeepSeek</b> (Perplexity OFF)"
-        if state.active_provider == "perplexity":
-            return "🟢 <b>Active AI: Perplexity</b> (DeepSeek OFF)"
-        return "⚪ <b>Active AI: NONE</b> (Both DeepSeek & Perplexity are OFF)"
+            return "🟢 <b>Active AI: DeepSeek</b> (Qwen OFF)"
+        if state.active_provider == "qwen":
+            return f"🟢 <b>Active AI: Qwen</b> (<code>{html.escape(self._current_qwen_model(state))}</code> | DeepSeek OFF)"
+        return "⚪ <b>Active AI: NONE</b> (Both DeepSeek & Qwen are OFF)"
+
+    # ---- Keyboards ----
 
     def _control_keyboard(self, state: UserState) -> InlineKeyboardMarkup:
         ds_btn = InlineKeyboardButton(
             "🟢 DeepSeek: ON" if state.active_provider == "deepseek" else "⚫ DeepSeek: OFF",
             callback_data="power:deepseek",
         )
-        pplx_btn = InlineKeyboardButton(
-            "🟢 Perplexity: ON" if state.active_provider == "perplexity" else "⚫ Perplexity: OFF",
-            callback_data="power:perplexity",
+        qwen_btn = InlineKeyboardButton(
+            "🟢 Qwen: ON" if state.active_provider == "qwen" else "⚫ Qwen: OFF",
+            callback_data="power:qwen",
         )
-        rows = [[ds_btn, pplx_btn]]
+        rows = [[ds_btn, qwen_btn]]
 
         if state.active_provider is not None:
             rows.append([InlineKeyboardButton("🔴 Turn Both OFF", callback_data="power:off")])
@@ -224,14 +223,13 @@ class DualAIBotController:
                 InlineKeyboardButton(f"👁 Show CoT: {'ON' if state.show_thinking else 'OFF'}", callback_data="toggle:show_think"),
                 InlineKeyboardButton(f"⚡ Stream: {'ON' if state.live_stream else 'OFF'}", callback_data="toggle:stream"),
             ])
-        elif state.active_provider == "perplexity":
-            mode_lbl = PPLX_MODES[state.pplx_mode][2]
-            src_lbl = PPLX_SOURCES[state.pplx_source][1]
+        elif state.active_provider == "qwen":
             rows.append([
-                InlineKeyboardButton(f"Mode: {mode_lbl}", callback_data="toggle:pplx_mode"),
-                InlineKeyboardButton(f"Focus: {src_lbl}", callback_data="toggle:pplx_source"),
+                InlineKeyboardButton(f"🧠 Thinking: {'ON' if state.qwen_thinking else 'OFF'}", callback_data="toggle:qwen_think"),
+                InlineKeyboardButton(f"🌐 Search: {'ON' if state.qwen_search else 'OFF'}", callback_data="toggle:qwen_search"),
             ])
             rows.append([
+                InlineKeyboardButton(f"🤖 {self._current_qwen_model(state)}", callback_data="toggle:qwen_model"),
                 InlineKeyboardButton(f"⚡ Stream: {'ON' if state.live_stream else 'OFF'}", callback_data="toggle:stream"),
             ])
 
@@ -249,7 +247,7 @@ class DualAIBotController:
         return InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("🟢 Turn ON DeepSeek", callback_data="power:deepseek"),
-                InlineKeyboardButton("🟢 Turn ON Perplexity", callback_data="power:perplexity"),
+                InlineKeyboardButton("🟢 Turn ON Qwen", callback_data="power:qwen"),
             ]
         ])
 
@@ -267,8 +265,8 @@ class DualAIBotController:
     # ---- Session Helpers ----
 
     def _active_threads_list(self, state: UserState) -> Tuple[List[ChatThread], int]:
-        if state.active_provider == "perplexity":
-            return state.pplx_threads, state.pplx_active_idx
+        if state.active_provider == "qwen":
+            return state.qwen_threads, state.qwen_active_idx
         return state.ds_threads, state.ds_active_idx
 
     async def _ensure_thread(self, state: UserState) -> ChatThread:
@@ -280,11 +278,13 @@ class DualAIBotController:
             state.ds_active_idx = min(state.ds_active_idx, len(state.ds_threads) - 1)
             return state.ds_threads[state.ds_active_idx]
         else:
-            if not state.pplx_threads:
-                state.pplx_threads.append(ChatThread(provider="perplexity", session_id="", title="PPLX Chat #1"))
-                state.pplx_active_idx = 0
-            state.pplx_active_idx = min(state.pplx_active_idx, len(state.pplx_threads) - 1)
-            return state.pplx_threads[state.pplx_active_idx]
+            if not state.qwen_threads:
+                await self.qwen.discover_models()
+                cid = await self.qwen.create_session(self._current_qwen_model(state))
+                state.qwen_threads.append(ChatThread(provider="qwen", session_id=cid, title="Qwen Chat #1"))
+                state.qwen_active_idx = 0
+            state.qwen_active_idx = min(state.qwen_active_idx, len(state.qwen_threads) - 1)
+            return state.qwen_threads[state.qwen_active_idx]
 
     # ---- Commands ----
 
@@ -293,10 +293,11 @@ class DualAIBotController:
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
         text = (
-            "<b>Dual-AI Bot Ready (DeepSeek + Perplexity)</b> ⚡\n\n"
+            "<b>Dual-AI Bot Ready (DeepSeek + Qwen)</b> ⚡\n\n"
             f"{self._power_status_line(state)}\n\n"
             "• Boot pe dono AIs <b>OFF</b> rehte hain.\n"
-            "• Neeche se <b>DeepSeek</b> ya <b>Perplexity</b> mein se koi <b>ek</b> ON karo (doosra automatically OFF ho jaayega)."
+            "• Neeche se <b>DeepSeek</b> ya <b>Qwen</b> mein se koi <b>ek</b> ON karo (doosra automatically OFF ho jaayega).\n"
+            "• Qwen cookies live set karne ke liye <code>/setqwen</code> ya J2TEAM <code>.json</code> file bhejo."
         )
         await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=self._control_keyboard(state))
 
@@ -306,19 +307,19 @@ class DualAIBotController:
         text = (
             "<b>Commands</b>\n"
             "/menu — Power Switch & Settings Panel\n"
-            "/deepseek — Turn ON DeepSeek (turns Perplexity OFF)\n"
-            "/perplexity — Turn ON Perplexity (turns DeepSeek OFF)\n"
+            "/deepseek — Turn ON DeepSeek (turns Qwen OFF)\n"
+            "/qwen — Turn ON Qwen (turns DeepSeek OFF)\n"
             "/off — Turn BOTH AIs OFF\n"
             "/new — Start fresh chat in active AI\n"
-            "/think — Toggle DeepSeek R1 DeepThink\n"
-            "/search — Toggle DeepSeek Web Search\n"
+            "/think — Toggle Thinking mode for active AI\n"
+            "/search — Toggle Web Search for active AI\n"
             "/sessions — Switch chat threads\n"
             "/stop — Stop current generation\n"
             "/export — Export active chat as .md\n"
-            "/status — Check DeepSeek + Perplexity Auth & Cron status\n"
+            "/status — Check DeepSeek + Qwen Auth & Cron status\n"
             "/settoken — Hot-update DeepSeek USER_TOKEN (or upload .json)\n"
             "/setcookies — Hot-update DeepSeek COOKIES (or upload .json)\n"
-            "/setpplx — Hot-update PERPLEXITY_COOKIES (or upload .json)"
+            "/setqwen — Hot-update QWEN_COOKIES (or upload J2TEAM .json)"
         )
         await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
@@ -339,11 +340,11 @@ class DualAIBotController:
         banner = self._set_provider(state, "deepseek")
         await update.message.reply_text(banner, parse_mode=ParseMode.HTML, reply_markup=self._control_keyboard(state))
 
-    async def cmd_perplexity(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async def cmd_qwen(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
-        banner = self._set_provider(state, "perplexity")
+        banner = self._set_provider(state, "qwen")
         await update.message.reply_text(banner, parse_mode=ParseMode.HTML, reply_markup=self._control_keyboard(state))
 
     async def cmd_off(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -358,16 +359,13 @@ class DualAIBotController:
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
         if state.active_provider is None:
-            await update.message.reply_text(
-                "⚪ Both AIs are OFF. Pehle koi ek ON karo:",
-                reply_markup=self._quick_power_keyboard(),
-            )
+            await update.message.reply_text("⚪ Both AIs are OFF. Pehle koi ek ON karo:", reply_markup=self._quick_power_keyboard())
             return
         await self._create_new_chat(update.effective_chat.id, context, state)
 
     async def _create_new_chat(self, chat_id: int, context: ContextTypes.DEFAULT_TYPE, state: UserState) -> None:
-        if state.active_provider == "deepseek":
-            try:
+        try:
+            if state.active_provider == "deepseek":
                 sid = await self.ds.create_session()
                 state.ds_threads.append(ChatThread(provider="deepseek", session_id=sid, title=f"DS Chat #{len(state.ds_threads)+1}"))
                 if len(state.ds_threads) > 10:
@@ -375,28 +373,38 @@ class DualAIBotController:
                     asyncio.create_task(self.ds.delete_session(old.session_id))
                 state.ds_active_idx = len(state.ds_threads) - 1
                 await context.bot.send_message(chat_id, f"🆕 Fresh DeepSeek session: <b>{state.ds_threads[-1].title}</b>", parse_mode=ParseMode.HTML)
-            except AIProviderError as exc:
-                await context.bot.send_message(chat_id, f"❌ {exc}")
-        elif state.active_provider == "perplexity":
-            state.pplx_threads.append(ChatThread(provider="perplexity", session_id="", title=f"PPLX Chat #{len(state.pplx_threads)+1}"))
-            if len(state.pplx_threads) > 10:
-                state.pplx_threads.pop(0)
-            state.pplx_active_idx = len(state.pplx_threads) - 1
-            await context.bot.send_message(chat_id, f"🆕 Fresh Perplexity thread: <b>{state.pplx_threads[-1].title}</b>", parse_mode=ParseMode.HTML)
+            elif state.active_provider == "qwen":
+                await self.qwen.discover_models()
+                cid = await self.qwen.create_session(self._current_qwen_model(state))
+                state.qwen_threads.append(ChatThread(provider="qwen", session_id=cid, title=f"Qwen Chat #{len(state.qwen_threads)+1}"))
+                if len(state.qwen_threads) > 10:
+                    state.qwen_threads.pop(0)
+                state.qwen_active_idx = len(state.qwen_threads) - 1
+                await context.bot.send_message(chat_id, f"🆕 Fresh Qwen session: <b>{state.qwen_threads[-1].title}</b>", parse_mode=ParseMode.HTML)
+        except AIProviderError as exc:
+            await context.bot.send_message(chat_id, f"❌ {exc}")
 
     async def cmd_think(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
-        state.ds_thinking = not state.ds_thinking
-        await update.message.reply_text(f"🧠 DeepSeek DeepThink: <b>{'ON' if state.ds_thinking else 'OFF'}</b>", parse_mode=ParseMode.HTML)
+        if state.active_provider == "qwen":
+            state.qwen_thinking = not state.qwen_thinking
+            await update.message.reply_text(f"🧠 Qwen Thinking: <b>{'ON' if state.qwen_thinking else 'OFF'}</b>", parse_mode=ParseMode.HTML)
+        else:
+            state.ds_thinking = not state.ds_thinking
+            await update.message.reply_text(f"🧠 DeepSeek DeepThink: <b>{'ON' if state.ds_thinking else 'OFF'}</b>", parse_mode=ParseMode.HTML)
 
     async def cmd_search(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
-        state.ds_search = not state.ds_search
-        await update.message.reply_text(f"🌐 DeepSeek Web Search: <b>{'ON' if state.ds_search else 'OFF'}</b>", parse_mode=ParseMode.HTML)
+        if state.active_provider == "qwen":
+            state.qwen_search = not state.qwen_search
+            await update.message.reply_text(f"🌐 Qwen Web Search: <b>{'ON' if state.qwen_search else 'OFF'}</b>", parse_mode=ParseMode.HTML)
+        else:
+            state.ds_search = not state.ds_search
+            await update.message.reply_text(f"🌐 DeepSeek Web Search: <b>{'ON' if state.ds_search else 'OFF'}</b>", parse_mode=ParseMode.HTML)
 
     async def cmd_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
@@ -416,7 +424,7 @@ class DualAIBotController:
 
     async def _send_sessions_picker(self, chat_id: int, context: ContextTypes.DEFAULT_TYPE, state: UserState) -> None:
         if state.active_provider is None:
-            await context.bot.send_message(chat_id, "⚪ Turn ON DeepSeek or Perplexity first.", reply_markup=self._quick_power_keyboard())
+            await context.bot.send_message(chat_id, "⚪ Turn ON DeepSeek or Qwen first.", reply_markup=self._quick_power_keyboard())
             return
         threads, active_idx = self._active_threads_list(state)
         if not threads:
@@ -460,14 +468,13 @@ class DualAIBotController:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
         state = self._get_state(update.effective_user.id)
-        msg = await update.message.reply_text("🔍 Checking DeepSeek & Perplexity health...")
+        msg = await update.message.reply_text("🔍 Checking DeepSeek & Qwen health...")
         text = await self._build_status_text(state)
         await msg.edit_text(text, parse_mode=ParseMode.HTML)
 
     async def _build_status_text(self, state: UserState) -> str:
         lines = [self._power_status_line(state), ""]
 
-        # DeepSeek check
         ds_d = self.ds.diagnostics()
         try:
             ds_info = await self.ds.verify_auth()
@@ -481,18 +488,17 @@ class DualAIBotController:
                 f"   Token: <code>{html.escape(ds_d['token_preview'])}</code> | Cookies: {ds_d['cookies_count']}"
             )
 
-        # Perplexity check
-        px_d = self.pplx.diagnostics()
+        qw_d = self.qwen.diagnostics()
         try:
-            px_info = await self.pplx.verify_auth()
+            qw_info = await self.qwen.verify_auth()
             lines.append(
-                f"🟢 <b>Perplexity:</b> HEALTHY (<code>{html.escape(str(px_info['account']))}</code>)\n"
-                f"   Session: <code>{html.escape(px_d['token_preview'])}</code> | Cookies: {px_d['cookies_count']} | Reqs: {px_d['requests']}"
+                f"🟢 <b>Qwen:</b> HEALTHY (<code>{html.escape(str(qw_info['account']))}</code>)\n"
+                f"   Token: <code>{html.escape(qw_d['token_preview'])}</code> | Cookies: {qw_d['cookies_count']} | Model: <code>{html.escape(self._current_qwen_model(state))}</code>"
             )
         except Exception as exc:
             lines.append(
-                f"🔴 <b>Perplexity:</b> <code>{html.escape(str(exc))}</code>\n"
-                f"   Session: <code>{html.escape(px_d['token_preview'])}</code> | Cookies: {px_d['cookies_count']}"
+                f"🔴 <b>Qwen:</b> <code>{html.escape(str(exc))}</code>\n"
+                f"   Token: <code>{html.escape(qw_d['token_preview'])}</code> | Cookies: {qw_d['cookies_count']}"
             )
 
         if self.stats_provider:
@@ -503,7 +509,7 @@ class DualAIBotController:
             )
         return "\n".join(lines)
 
-    # ---- Hot Credential Updates ----
+    # ---- Hot Credential Updates (Text OR .json File Upload) ----
 
     async def cmd_settoken(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
@@ -541,21 +547,30 @@ class DualAIBotController:
             parse_mode=ParseMode.HTML,
         )
 
-    async def cmd_setpplx(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async def cmd_setqwen(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed(update):
             return await self._reject_unauthorized(update)
         raw = " ".join(context.args).strip()
         if not raw:
-            await update.message.reply_text("Usage: <code>/setpplx PERPLEXITY_COOKIES</code> (or upload J2TEAM .json with caption /setpplx)", parse_mode=ParseMode.HTML)
+            await update.message.reply_text(
+                "Usage: <code>/setqwen QWEN_COOKIES</code>\n"
+                "Ya J2TEAM se exported <code>qwen_cookies.json</code> file bhejo caption <code>/setqwen</code> ke saath!",
+                parse_mode=ParseMode.HTML,
+            )
             return
-        cnt = self.pplx.update_cookies(raw)
+        cnt = self.qwen.update_cookies(raw)
         try:
             await update.message.delete()
         except Exception:
             pass
+        if not cnt:
+            await context.bot.send_message(update.effective_chat.id, "❌ No valid Qwen cookies/token parsed.")
+            return
+        state = self._get_state(update.effective_user.id)
+        status = await self._build_status_text(state)
         await context.bot.send_message(
             update.effective_chat.id,
-            f"✅ <b>PERPLEXITY_COOKIES</b> updated ({cnt} cookies)." if cnt else "❌ No valid Perplexity cookies found.",
+            f"✅ <b>QWEN_COOKIES</b> updated ({cnt} cookies loaded).\n\n{status}",
             parse_mode=ParseMode.HTML,
         )
 
@@ -571,10 +586,7 @@ class DualAIBotController:
 
         if data.startswith("power:"):
             target = data.split(":", 1)[1]
-            if target == "off":
-                banner = self._set_provider(state, None)
-            elif target == state.active_provider:
-                # Tapping the already-ON provider toggles it OFF
+            if target == "off" or target == state.active_provider:
                 banner = self._set_provider(state, None)
             else:
                 banner = self._set_provider(state, target)
@@ -594,16 +606,17 @@ class DualAIBotController:
                 state.ds_thinking = not state.ds_thinking
             elif key == "ds_search":
                 state.ds_search = not state.ds_search
+            elif key == "qwen_think":
+                state.qwen_thinking = not state.qwen_thinking
+            elif key == "qwen_search":
+                state.qwen_search = not state.qwen_search
+            elif key == "qwen_model":
+                await self.qwen.discover_models()
+                state.qwen_model_idx = (state.qwen_model_idx + 1) % max(1, len(self.qwen.available_models))
             elif key == "show_think":
                 state.show_thinking = not state.show_thinking
             elif key == "stream":
                 state.live_stream = not state.live_stream
-            elif key == "pplx_mode":
-                order = ["auto", "pro", "research"]
-                state.pplx_mode = order[(order.index(state.pplx_mode) + 1) % len(order)]
-            elif key == "pplx_source":
-                order = ["web", "academic", "social"]
-                state.pplx_source = order[(order.index(state.pplx_source) + 1) % len(order)]
             try:
                 await query.edit_message_reply_markup(reply_markup=self._control_keyboard(state))
             except BadRequest:
@@ -616,14 +629,14 @@ class DualAIBotController:
             if prov == "deepseek" and 0 <= idx < len(state.ds_threads):
                 state.ds_active_idx = idx
                 await query.edit_message_text(f"✅ Active DeepSeek thread: <b>{html.escape(state.ds_threads[idx].title)}</b>", parse_mode=ParseMode.HTML)
-            elif prov == "perplexity" and 0 <= idx < len(state.pplx_threads):
-                state.pplx_active_idx = idx
-                await query.edit_message_text(f"✅ Active Perplexity thread: <b>{html.escape(state.pplx_threads[idx].title)}</b>", parse_mode=ParseMode.HTML)
+            elif prov == "qwen" and 0 <= idx < len(state.qwen_threads):
+                state.qwen_active_idx = idx
+                await query.edit_message_text(f"✅ Active Qwen thread: <b>{html.escape(state.qwen_threads[idx].title)}</b>", parse_mode=ParseMode.HTML)
             return
 
         if data == "action:new":
             if state.active_provider is None:
-                await context.bot.send_message(update.effective_chat.id, "⚪ Turn ON DeepSeek or Perplexity first.", reply_markup=self._quick_power_keyboard())
+                await context.bot.send_message(update.effective_chat.id, "⚪ Turn ON DeepSeek or Qwen first.", reply_markup=self._quick_power_keyboard())
             else:
                 await self._create_new_chat(update.effective_chat.id, context, state)
         elif data == "action:menu":
@@ -663,8 +676,7 @@ class DualAIBotController:
             return
 
         caption = (msg.caption or "").strip()
-        # Support .json file uploads for /settoken, /setcookies, /setpplx
-        if msg.document and caption.lower().startswith(("/settoken", "/setcookies", "/setpplx")):
+        if msg.document and caption.lower().startswith(("/settoken", "/setcookies", "/setqwen")):
             tg_file = await context.bot.get_file(msg.document.file_id)
             raw_text = bytes(await tg_file.download_as_bytearray()).decode("utf-8", errors="ignore")
             try:
@@ -672,21 +684,26 @@ class DualAIBotController:
             except Exception:
                 pass
             cmd = caption.lower().split()[0]
+            state = self._get_state(update.effective_user.id)
             if cmd == "/settoken":
                 ok = self.ds.update_token(raw_text)
-                reply = "✅ DeepSeek USER_TOKEN loaded from file!" if ok else "❌ userToken not found in that file."
+                reply = "✅ DeepSeek USER_TOKEN loaded from file!" if ok else "❌ userToken not found in file."
             elif cmd == "/setcookies":
                 cnt = self.ds.update_cookies(raw_text)
                 reply = f"✅ {cnt} DeepSeek cookies loaded from file!" if cnt else "❌ No cookies found in file."
             else:
-                cnt = self.pplx.update_cookies(raw_text)
-                reply = f"✅ {cnt} Perplexity cookies loaded from file!" if cnt else "❌ No Perplexity cookies found in file."
+                cnt = self.qwen.update_cookies(raw_text)
+                if cnt:
+                    st_txt = await self._build_status_text(state)
+                    await context.bot.send_message(update.effective_chat.id, f"✅ {cnt} Qwen cookies loaded!\n\n{st_txt}", parse_mode=ParseMode.HTML)
+                    return
+                reply = "❌ No Qwen cookies found in file."
             await context.bot.send_message(update.effective_chat.id, reply)
             return
 
         state = self._get_state(update.effective_user.id)
 
-        # CRITICAL: Enforce default-OFF behavior!
+        # CRITICAL: Default OFF guard!
         if state.active_provider is None:
             await msg.reply_text(
                 "⚪ <b>Dono AIs abhi OFF hain.</b>\nKisi ek ko ON karo (ek time pe sirf ek hi ON hoga):",
@@ -729,13 +746,12 @@ class DualAIBotController:
                             await status_msg.edit_text("❌ DeepSeek file upload failed.")
                             return
                 else:
-                    # Perplexity text/code inline support
                     if mime.startswith("text/") or filename.endswith((".py", ".js", ".ts", ".json", ".md", ".txt", ".csv", ".html")):
-                        decoded = file_bytes.decode("utf-8", errors="replace")[:25000]
+                        decoded = file_bytes.decode("utf-8", errors="replace")[:30000]
                         prompt = f"[File: {filename}]\n```\n{decoded}\n```\n\n{prompt or 'Analyze this file.'}"
                         await status_msg.delete()
                     else:
-                        await status_msg.edit_text("ℹ️ Binary/image uploads are supported on DeepSeek. Switch to /deepseek for images/PDFs.")
+                        await status_msg.edit_text("ℹ️ Images/PDFs native upload DeepSeek mode mein supported hai. Text/code files dono pe chalengi.")
                         return
             except Exception as exc:
                 await status_msg.edit_text(f"❌ Attachment error: {exc}")
@@ -770,9 +786,12 @@ class DualAIBotController:
                 badges.append("🌐 Search")
             init_text = f"<i>{' • '.join(badges)} — Solving PoW & connecting...</i>"
         else:
-            mode_lbl = PPLX_MODES[state.pplx_mode][2]
-            src_lbl = PPLX_SOURCES[state.pplx_source][1]
-            init_text = f"<i>Perplexity • {mode_lbl} • {src_lbl} — Searching...</i>"
+            badges = [f"Qwen ({self._current_qwen_model(state)})"]
+            if state.qwen_thinking:
+                badges.append("🧠 Think")
+            if state.qwen_search:
+                badges.append("🌐 Search")
+            init_text = f"<i>{' • '.join(badges)} — Connecting...</i>"
 
         placeholder = await context.bot.send_message(
             chat_id,
@@ -798,30 +817,26 @@ class DualAIBotController:
                 stream = self.ds.stream_chat(
                     prompt=prompt,
                     chat_session_id=thread.session_id,
-                    parent_message_id=thread.parent_message_id,
+                    parent_message_id=int(thread.parent_message_id) if thread.parent_message_id is not None else None,
                     thinking_enabled=state.ds_thinking,
                     search_enabled=state.ds_search,
                     ref_file_ids=ref_file_ids,
                     cancel_event=state.cancel_event,
                 )
             else:
-                stream = self.pplx.stream_ask(
+                stream = self.qwen.stream_chat(
                     prompt=prompt,
-                    mode_key=state.pplx_mode,
-                    source_key=state.pplx_source,
-                    last_backend_uuid=thread.session_id or None,
-                    read_write_token=thread.read_write_token,
+                    chat_id=thread.session_id,
+                    model=self._current_qwen_model(state),
+                    parent_id=str(thread.parent_message_id) if thread.parent_message_id else None,
+                    thinking_enabled=state.qwen_thinking,
+                    search_enabled=state.qwen_search,
                     cancel_event=state.cancel_event,
                 )
 
             async for delta in stream:
                 if delta.kind == "meta" and delta.message_id is not None:
-                    if provider == "deepseek":
-                        thread.parent_message_id = int(delta.message_id)
-                    else:
-                        thread.session_id = str(delta.message_id)
-                        if delta.extra_meta.get("read_write_token"):
-                            thread.read_write_token = str(delta.extra_meta["read_write_token"])
+                    thread.parent_message_id = delta.message_id
                 elif delta.kind == "thinking":
                     thinking_buf.append(delta.text)
                 elif delta.kind == "content":
@@ -832,10 +847,7 @@ class DualAIBotController:
                             seen_urls.add(r["url"])
                             search_refs.append(r)
                 elif delta.kind == "done" and delta.message_id is not None:
-                    if provider == "deepseek":
-                        thread.parent_message_id = int(delta.message_id)
-                    else:
-                        thread.session_id = str(delta.message_id)
+                    thread.parent_message_id = delta.message_id
 
                 now = time.monotonic()
                 if state.live_stream and (now - last_edit) >= STREAM_EDIT_INTERVAL:
@@ -867,7 +879,7 @@ class DualAIBotController:
             await self._deliver_final(placeholder, chat_id, context, state, full_thinking, full_content, search_refs)
 
         except AIProviderError as exc:
-            hint = "/settoken / /setcookies" if provider == "deepseek" else "/setpplx"
+            hint = "/settoken / /setcookies" if provider == "deepseek" else "/setqwen"
             err_html = f"❌ <b>{provider.title()} Error:</b>\n<code>{html.escape(str(exc))}</code>"
             if exc.auth_expired:
                 err_html += f"\n\n💡 Check <code>/status</code> or refresh via <code>{hint}</code>."
@@ -888,7 +900,7 @@ class DualAIBotController:
     def _format_live_preview(self, thinking: str, content: str, search_count: int) -> str:
         parts: List[str] = []
         if search_count:
-            parts.append(f"🌐 <i>Reading {search_count} sources...</i>")
+            parts.append(f"🌐 <i>Searched {search_count} sources...</i>")
         if thinking and not content:
             parts.append(f"🧠 <b>Thinking...</b>\n<blockquote>{html.escape(thinking[-1200:])}</blockquote>")
         elif content:
@@ -956,19 +968,19 @@ class DualAIBotController:
 BOT_COMMANDS = [
     BotCommand("start", "Launch Dual-AI Bot (Default OFF)"),
     BotCommand("menu", "Power Switch & AI Settings"),
-    BotCommand("deepseek", "Turn ON DeepSeek (Perplexity OFF)"),
-    BotCommand("perplexity", "Turn ON Perplexity (DeepSeek OFF)"),
+    BotCommand("deepseek", "Turn ON DeepSeek (Qwen OFF)"),
+    BotCommand("qwen", "Turn ON Qwen (DeepSeek OFF)"),
     BotCommand("off", "Turn BOTH AIs OFF"),
     BotCommand("new", "Start fresh chat in active AI"),
-    BotCommand("think", "Toggle DeepSeek R1 DeepThink"),
-    BotCommand("search", "Toggle DeepSeek Web Search"),
+    BotCommand("think", "Toggle Thinking mode"),
+    BotCommand("search", "Toggle Web Search"),
     BotCommand("sessions", "Switch chat threads"),
     BotCommand("stop", "Stop current generation"),
     BotCommand("export", "Export active chat as .md"),
-    BotCommand("status", "Check DeepSeek + Perplexity Auth & Cron"),
+    BotCommand("status", "Check DeepSeek + Qwen Auth & Cron"),
     BotCommand("settoken", "Hot-update DeepSeek USER_TOKEN"),
     BotCommand("setcookies", "Hot-update DeepSeek COOKIES"),
-    BotCommand("setpplx", "Hot-update PERPLEXITY_COOKIES"),
+    BotCommand("setqwen", "Hot-update QWEN_COOKIES (or upload .json)"),
     BotCommand("help", "Show all commands"),
 ]
 
@@ -979,7 +991,7 @@ def register_handlers(app: Application, controller: DualAIBotController) -> None
     app.add_handler(CommandHandler("menu", controller.cmd_menu))
     app.add_handler(CommandHandler("settings", controller.cmd_menu))
     app.add_handler(CommandHandler("deepseek", controller.cmd_deepseek))
-    app.add_handler(CommandHandler("perplexity", controller.cmd_perplexity))
+    app.add_handler(CommandHandler("qwen", controller.cmd_qwen))
     app.add_handler(CommandHandler("off", controller.cmd_off))
     app.add_handler(CommandHandler("new", controller.cmd_new))
     app.add_handler(CommandHandler("clear", controller.cmd_new))
@@ -991,6 +1003,6 @@ def register_handlers(app: Application, controller: DualAIBotController) -> None
     app.add_handler(CommandHandler("status", controller.cmd_status))
     app.add_handler(CommandHandler("settoken", controller.cmd_settoken))
     app.add_handler(CommandHandler("setcookies", controller.cmd_setcookies))
-    app.add_handler(CommandHandler("setpplx", controller.cmd_setpplx))
+    app.add_handler(CommandHandler("setqwen", controller.cmd_setqwen))
     app.add_handler(CallbackQueryHandler(controller.on_callback))
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND, controller.on_message))

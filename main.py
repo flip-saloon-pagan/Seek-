@@ -1,14 +1,14 @@
 """
-Render Web Service Entrypoint (FastAPI + Dual-AI Telegram Bot + cron-job.org Keep-Alive)
+Render Web Service Entrypoint (FastAPI + DeepSeek & Qwen Telegram Bot + cron-job.org Keep-Alive)
 ENV Variables:
-  - BOT_TOKEN           : Telegram Bot Token from @BotFather
-  - TG_ID               : Owner Telegram User ID (comma-separated supported)
-  - USER_TOKEN          : DeepSeek userToken (raw or localStorage JSON)
-  - COOKIES             : DeepSeek cookies (J2TEAM JSON, Cookie-Editor array, or header string)
-  - PERPLEXITY_COOKIES  : Perplexity cookies (J2TEAM JSON, Cookie-Editor array, header string, or raw session token)
+  - BOT_TOKEN     : Telegram Bot Token from @BotFather
+  - TG_ID         : Owner Telegram User ID (comma-separated supported)
+  - USER_TOKEN    : DeepSeek userToken (raw or localStorage JSON)
+  - COOKIES       : DeepSeek cookies (J2TEAM JSON, Cookie-Editor array, or header string)
+  - QWEN_COOKIES  : Qwen Chat cookies (J2TEAM JSON, Cookie-Editor array, header string, or raw token; also settable via /setqwen in Telegram)
 
 Boot Safety:
-  - Both DeepSeek and Perplexity start OFF by default; zero AI network calls occur on boot or /ping.
+  - Both DeepSeek and Qwen start OFF by default; zero AI network calls occur on boot or /ping.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse
 from telegram import Update
 from telegram.ext import Application
 
-from ai_clients import DeepSeekClient, PerplexityClient
+from ai_clients import DeepSeekClient, QwenClient
 from bot_handlers import BOT_COMMANDS, DualAIBotController, register_handlers
 
 logging.basicConfig(
@@ -38,7 +38,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 TG_ID_RAW = os.getenv("TG_ID", "").strip()
 USER_TOKEN = os.getenv("USER_TOKEN", "").strip()
 COOKIES = os.getenv("COOKIES", "").strip()
-PERPLEXITY_COOKIES = os.getenv("PERPLEXITY_COOKIES", "").strip()
+QWEN_COOKIES = os.getenv("QWEN_COOKIES", "").strip()
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 USE_POLLING = os.getenv("USE_POLLING", "").strip().lower() in ("1", "true", "yes")
 
@@ -75,10 +75,10 @@ def get_runtime_stats() -> Dict[str, object]:
 
 
 ds_client = DeepSeekClient(user_token=USER_TOKEN, cookies_raw=COOKIES)
-pplx_client = PerplexityClient(cookies_raw=PERPLEXITY_COOKIES)
+qwen_client = QwenClient(cookies_raw=QWEN_COOKIES)
 controller = DualAIBotController(
     ds_client=ds_client,
-    pplx_client=pplx_client,
+    qwen_client=qwen_client,
     allowed_ids=ALLOWED_IDS,
     stats_provider=get_runtime_stats,
 )
@@ -100,7 +100,7 @@ async def lifespan(app: FastAPI):
 
     try:
         await tg_app.bot.set_my_commands(BOT_COMMANDS)
-        logger.info("Synced %d Telegram bot commands (Both AIs default OFF).", len(BOT_COMMANDS))
+        logger.info("Synced %d Telegram bot commands (DeepSeek & Qwen default OFF).", len(BOT_COMMANDS))
     except Exception as exc:
         logger.warning("Could not sync bot commands: %s", exc)
 
@@ -123,7 +123,7 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     await ds_client.close()
-    await pplx_client.close()
+    await qwen_client.close()
 
 
 app = FastAPI(title="Dual-AI Telegram Bot", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -133,7 +133,7 @@ app = FastAPI(title="Dual-AI Telegram Bot", docs_url=None, redoc_url=None, opena
 async def root_check(request: Request):
     if request.method == "HEAD":
         return Response(status_code=200)
-    return JSONResponse({"status": "ok", "service": "dual-ai-tg-bot", "default_ai_state": "OFF", **get_runtime_stats()})
+    return JSONResponse({"status": "ok", "service": "deepseek-qwen-tg-bot", "default_ai_state": "OFF", **get_runtime_stats()})
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -148,7 +148,7 @@ async def cron_keepalive(request: Request):
             "ok": True,
             "mode": "webhook" if (RENDER_EXTERNAL_URL and not USE_POLLING) else "polling",
             "deepseek_configured": bool(ds_client.user_token),
-            "perplexity_configured": bool(pplx_client.diagnostics()["configured"]),
+            "qwen_configured": bool(qwen_client.diagnostics()["configured"]),
             **get_runtime_stats(),
         }
     )
