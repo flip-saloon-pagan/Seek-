@@ -1,0 +1,762 @@
+"""
+DeepSeek Web API Stealth Client (Unofficial)
+- Uses curl_cffi with Chrome TLS/HTTP2 impersonation to avoid Cloudflare/WAF challenges
+- Supports USER_TOKEN (raw or localStorage JSON) + COOKIES (header string or Cookie-Editor JSON)
+- Dual-engine DeepSeekHashV1 PoW solver: native WASM (wasmtime) + pure-Python Keccak-f[1600] fallback
+- Full SSE streaming parser (Thinking/R1 + Response + Web Search citations + Stop Stream + File Upload)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import re
+import struct
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+
+from curl_cffi.requests import AsyncSession
+
+logger = logging.getLogger("deepseek_client")
+
+DEEPSEEK_ORIGIN = "https://chat.deepseek.com"
+DEEPSEEK_API_BASE = f"{DEEPSEEK_ORIGIN}/api/v0"
+DEFAULT_WASM_URL = "https://fe-static.deepseek.com/chat/static/sha3_wasm_bg.7b9ca65ddd.wasm"
+WASM_CACHE_PATH = Path("/tmp/sha3_wasm_bg.wasm")
+IMPERSONATE_PROFILES = ("chrome131", "chrome124", "chrome120", "chrome")
+
+# ---------------------------------------------------------------------------
+# Credential Parsers (Flexible ENV inputs)
+# ---------------------------------------------------------------------------
+
+
+def parse_user_token(raw: str) -> str:
+    """Accepts raw Bearer token OR localStorage.getItem('userToken') JSON string."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    if raw.lower().startswith("bearer "):
+        raw = raw[7:].strip()
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and parsed.get("value"):
+                return str(parsed["value"]).strip()
+        except Exception:
+            pass
+    # Handle double-encoded JSON string
+    if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
+        try:
+            unwrapped = json.loads(raw)
+            if isinstance(unwrapped, str):
+                return parse_user_token(unwrapped)
+        except Exception:
+            raw = raw.strip("\"'")
+    return raw
+
+
+def parse_cookies(raw: str) -> Dict[str, str]:
+    """Accepts Cookie header string ('a=1; b=2') OR Cookie-Editor / EditThisCookie JSON array."""
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
+    if raw.startswith("[") or raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            if isinstance(data, list):
+                out: Dict[str, str] = {}
+                for item in data:
+                    if isinstance(item, dict) and item.get("name"):
+                        out[str(item["name"])] = str(item.get("value", ""))
+                return out
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+        except Exception:
+            pass
+    out = {}
+    for part in raw.split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip()
+        if k:
+            out[k] = v.strip()
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python DeepSeekHashV1 Fallback (Keccak-f[1600] skipping round 0)
+# ---------------------------------------------------------------------------
+
+_RC = [
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
+    0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+    0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+]
+
+_ROT = [
+    [0, 36, 3, 41, 18],
+    [1, 44, 10, 45, 2],
+    [62, 6, 43, 15, 61],
+    [28, 55, 25, 21, 56],
+    [27, 20, 39, 8, 14],
+]
+
+_MASK64 = 0xFFFFFFFFFFFFFFFF
+
+
+def _rol64(val: int, shift: int) -> int:
+    return ((val << shift) | (val >> (64 - shift))) & _MASK64
+
+
+def _keccak_f1600_ds(state: List[int]) -> None:
+    """DeepSeekHashV1 permutation: Keccak-f[1600] executing rounds 1..23 (skipping round 0)."""
+    for rnd in range(1, 24):
+        c = [
+            state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
+            for x in range(5)
+        ]
+        d = [c[(x - 1) % 5] ^ _rol64(c[(x + 1) % 5], 1) for x in range(5)]
+        for i in range(25):
+            state[i] ^= d[i % 5]
+
+        b = [0] * 25
+        for x in range(5):
+            for y in range(5):
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rol64(state[x + 5 * y], _ROT[x][y])
+
+        for x in range(5):
+            for y in range(5):
+                idx = x + 5 * y
+                state[idx] = b[idx] ^ ((~b[((x + 1) % 5) + 5 * y] & _MASK64) & b[((x + 2) % 5) + 5 * y])
+
+        state[0] ^= _RC[rnd]
+
+
+def deepseek_hash_v1(data: bytes) -> bytes:
+    """Pure-Python DeepSeekHashV1 (SHA3-256 with Keccak-f rounds 1..23)."""
+    rate = 136
+    padded = bytearray(data)
+    padded.append(0x06)
+    while len(padded) % rate != 0:
+        padded.append(0x00)
+    padded[-1] |= 0x80
+
+    state = [0] * 25
+    for off in range(0, len(padded), rate):
+        block = padded[off : off + rate]
+        for i in range(rate // 8):
+            lane = struct.unpack_from("<Q", block, i * 8)[0]
+            state[i] ^= lane
+        _keccak_f1600_ds(state)
+
+    out = bytearray()
+    for i in range(4):
+        out.extend(struct.pack("<Q", state[i]))
+    return bytes(out)
+
+
+def _solve_pow_python(challenge_hex: str, prefix: str, difficulty: int) -> int:
+    target = bytes.fromhex(challenge_hex)
+    prefix_bytes = prefix.encode("utf-8")
+    for nonce in range(int(difficulty)):
+        if deepseek_hash_v1(prefix_bytes + str(nonce).encode("ascii")) == target:
+            return nonce
+    raise RuntimeError("Pure-Python PoW solver exhausted difficulty without finding answer.")
+
+
+# ---------------------------------------------------------------------------
+# WASM PoW Solver (Primary - Ultra Fast ~30-100ms)
+# ---------------------------------------------------------------------------
+
+
+class DeepSeekPoWSolver:
+    """Solves DeepSeekHashV1 using official sha3_wasm_bg.wasm via wasmtime, with pure-Python fallback."""
+
+    def __init__(self) -> None:
+        self._wasm_bytes: Optional[bytes] = None
+        self._lock = asyncio.Lock()
+
+    async def ensure_wasm(self, session: AsyncSession) -> Optional[bytes]:
+        if self._wasm_bytes:
+            return self._wasm_bytes
+        async with self._lock:
+            if self._wasm_bytes:
+                return self._wasm_bytes
+            if WASM_CACHE_PATH.exists() and WASM_CACHE_PATH.stat().st_size > 10_000:
+                self._wasm_bytes = WASM_CACHE_PATH.read_bytes()
+                return self._wasm_bytes
+
+            urls_to_try = [os.getenv("DEEPSEEK_WASM_URL", "").strip() or DEFAULT_WASM_URL]
+            # Auto-discover latest wasm URL from chat.deepseek.com if default fails
+            for url in urls_to_try:
+                try:
+                    resp = await session.get(url, timeout=20)
+                    if resp.status_code == 200 and resp.content[:4] == b"\x00asm":
+                        self._wasm_bytes = resp.content
+                        WASM_CACHE_PATH.write_bytes(self._wasm_bytes)
+                        logger.info("Loaded DeepSeek PoW WASM (%d bytes) from %s", len(self._wasm_bytes), url)
+                        return self._wasm_bytes
+                except Exception as exc:
+                    logger.warning("Failed fetching WASM from %s: %s", url, exc)
+
+            # Fallback discovery: inspect homepage HTML for updated sha3_wasm_bg.*.wasm
+            try:
+                home = await session.get(DEEPSEEK_ORIGIN, timeout=15)
+                match = re.search(r"https://fe-static\.deepseek\.com/[^\s\"']+sha3_wasm_bg[^\"']+\.wasm", home.text)
+                if match:
+                    discovered = match.group(0)
+                    resp = await session.get(discovered, timeout=20)
+                    if resp.status_code == 200 and resp.content[:4] == b"\x00asm":
+                        self._wasm_bytes = resp.content
+                        WASM_CACHE_PATH.write_bytes(self._wasm_bytes)
+                        logger.info("Auto-discovered DeepSeek PoW WASM from %s", discovered)
+                        return self._wasm_bytes
+            except Exception as exc:
+                logger.warning("WASM auto-discovery failed: %s", exc)
+            return None
+
+    def _solve_wasm_sync(self, wasm_bytes: bytes, challenge: str, prefix: str, difficulty: float) -> int:
+        from wasmtime import Linker, Module, Store
+
+        store = Store()
+        linker = Linker(store.engine)
+        module = Module(store.engine, wasm_bytes)
+        instance = linker.instantiate(store, module)
+        exports = instance.exports(store)
+
+        memory = exports["memory"]
+        add_to_stack = exports["__wbindgen_add_to_stack_pointer"]
+        alloc = exports["__wbindgen_export_0"]
+        wasm_solve = exports["wasm_solve"]
+
+        ch_bytes = challenge.encode("utf-8")
+        pre_bytes = prefix.encode("utf-8")
+
+        ch_ptr = alloc(store, len(ch_bytes), 1)
+        memory.write(store, ch_bytes, ch_ptr)
+
+        pre_ptr = alloc(store, len(pre_bytes), 1)
+        memory.write(store, pre_bytes, pre_ptr)
+
+        retptr = add_to_stack(store, -16)
+        try:
+            wasm_solve(store, retptr, ch_ptr, len(ch_bytes), pre_ptr, len(pre_bytes), float(difficulty))
+            raw = bytes(memory.read(store, retptr, retptr + 16))
+            status = struct.unpack_from("<i", raw, 0)[0]
+            value = struct.unpack_from("<d", raw, 8)[0]
+            if status == 0:
+                raise RuntimeError("WASM wasm_solve returned status=0 (no solution)")
+            return int(value)
+        finally:
+            add_to_stack(store, 16)
+
+    async def solve(self, session: AsyncSession, challenge_data: Dict[str, Any]) -> Tuple[int, str]:
+        algorithm = challenge_data.get("algorithm", "")
+        if algorithm != "DeepSeekHashV1":
+            raise RuntimeError(f"Unsupported PoW algorithm: {algorithm}")
+
+        challenge = str(challenge_data["challenge"])
+        salt = str(challenge_data["salt"])
+        expire_at = challenge_data["expire_at"]
+        difficulty = int(challenge_data.get("difficulty", 144000))
+        prefix = f"{salt}_{expire_at}_"
+
+        wasm_bytes = await self.ensure_wasm(session)
+        if wasm_bytes:
+            try:
+                ans = await asyncio.to_thread(self._solve_wasm_sync, wasm_bytes, challenge, prefix, float(difficulty))
+                return ans, "wasm"
+            except Exception as exc:
+                logger.warning("WASM solver error (%s), falling back to pure-Python solver", exc)
+
+        ans = await asyncio.to_thread(_solve_pow_python, challenge, prefix, difficulty)
+        return ans, "python"
+
+
+# ---------------------------------------------------------------------------
+# SSE Event Types
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class StreamDelta:
+    kind: str  # "thinking" | "content" | "search" | "meta" | "done" | "error"
+    text: str = ""
+    message_id: Optional[int] = None
+    search_results: List[Dict[str, str]] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# DeepSeek Stealth Web Client
+# ---------------------------------------------------------------------------
+
+
+class DeepSeekError(Exception):
+    def __init__(self, message: str, code: Optional[int] = None, auth_expired: bool = False):
+        super().__init__(message)
+        self.code = code
+        self.auth_expired = auth_expired
+
+
+class DeepSeekClient:
+    """Async stealth client for chat.deepseek.com/api/v0."""
+
+    def __init__(self, user_token: str, cookies_raw: str) -> None:
+        self.user_token: str = parse_user_token(user_token)
+        self.cookies: Dict[str, str] = parse_cookies(cookies_raw)
+        self.device_id: str = str(uuid.uuid4())
+        self.pow_solver = DeepSeekPoWSolver()
+        self._session: Optional[AsyncSession] = None
+        self._impersonate: str = IMPERSONATE_PROFILES[0]
+        self._req_count: int = 0
+        self._last_pow_ms: int = 0
+        self._last_pow_engine: str = "uninitialized"
+
+    async def _get_session(self) -> AsyncSession:
+        if self._session is not None:
+            return self._session
+        for profile in IMPERSONATE_PROFILES:
+            try:
+                self._session = AsyncSession(impersonate=profile, timeout=120)
+                self._impersonate = profile
+                logger.info("Initialized curl_cffi AsyncSession with impersonate=%s", profile)
+                return self._session
+            except Exception:
+                continue
+        self._session = AsyncSession(timeout=120)
+        self._impersonate = "default"
+        return self._session
+
+    async def close(self) -> None:
+        if self._session is not None:
+            try:
+                await self._session.close()
+            except Exception:
+                pass
+            self._session = None
+
+    def update_token(self, new_token: str) -> None:
+        self.user_token = parse_user_token(new_token)
+
+    def update_cookies(self, new_cookies: str) -> None:
+        self.cookies = parse_cookies(new_cookies)
+
+    def _cookie_header(self) -> str:
+        return "; ".join(f"{k}={v}" for k, v in self.cookies.items() if k and v is not None)
+
+    def _absorb_set_cookies(self, resp: Any) -> None:
+        try:
+            for k, v in resp.cookies.items():
+                if k and v:
+                    self.cookies[k] = v
+        except Exception:
+            pass
+
+    def _base_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        headers = {
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Origin": DEEPSEEK_ORIGIN,
+            "Referer": f"{DEEPSEEK_ORIGIN}/",
+            "X-App-Version": "20241129.1",
+            "X-Client-Locale": "en_US",
+            "X-Client-Platform": "web",
+            "X-Client-Version": "1.0.0-always",
+            "X-Client-Bundle-Id": "com.deepseek.chat",
+            "X-Device-Id": self.device_id,
+        }
+        if self.user_token:
+            headers["Authorization"] = f"Bearer {self.user_token}"
+        cookie_str = self._cookie_header()
+        if cookie_str:
+            headers["Cookie"] = cookie_str
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _check_http_errors(self, status_code: int, text: str) -> None:
+        if status_code in (401, 403):
+            if "cloudflare" in text.lower() or "just a moment" in text.lower() or "waf" in text.lower():
+                raise DeepSeekError(
+                    "Cloudflare/WAF challenge triggered. Refresh COOKIES (include cf_clearance / aws-waf-token).",
+                    code=status_code,
+                    auth_expired=True,
+                )
+            raise DeepSeekError(
+                "DeepSeek Auth expired (401/403). Update USER_TOKEN / COOKIES via /settoken or Render ENV.",
+                code=status_code,
+                auth_expired=True,
+            )
+        if status_code == 202:
+            raise DeepSeekError(
+                "AWS WAF 202 challenge detected. Refresh COOKIES from a logged-in browser session.",
+                code=202,
+                auth_expired=True,
+            )
+        if status_code == 429:
+            raise DeepSeekError("DeepSeek rate limit (429). Wait a few seconds and retry.", code=429)
+        if status_code >= 500:
+            raise DeepSeekError(f"DeepSeek server busy (HTTP {status_code}). Try again shortly.", code=status_code)
+
+    async def _post_json(
+        self,
+        path: str,
+        payload: Dict[str, Any],
+        extra_headers: Optional[Dict[str, str]] = None,
+        retries: int = 2,
+    ) -> Dict[str, Any]:
+        session = await self._get_session()
+        url = f"{DEEPSEEK_API_BASE}{path}"
+        headers = self._base_headers({"Content-Type": "application/json", **(extra_headers or {})})
+
+        last_err: Optional[Exception] = None
+        for attempt in range(retries + 1):
+            try:
+                resp = await session.post(url, headers=headers, json=payload, timeout=45)
+                self._absorb_set_cookies(resp)
+                self._check_http_errors(resp.status_code, resp.text)
+                data = resp.json()
+                code = data.get("code")
+                if code not in (0, None):
+                    msg = data.get("msg") or f"API error code {code}"
+                    is_auth = code in (40001, 40002, 40003, 10001) or "token" in msg.lower() or "login" in msg.lower()
+                    raise DeepSeekError(f"DeepSeek API error ({code}): {msg}", code=code, auth_expired=is_auth)
+                return data
+            except DeepSeekError as exc:
+                if exc.auth_expired or attempt >= retries:
+                    raise
+                last_err = exc
+            except Exception as exc:
+                if attempt >= retries:
+                    raise DeepSeekError(f"Network error calling {path}: {exc}") from exc
+                last_err = exc
+            await asyncio.sleep(1.2 * (attempt + 1))
+        raise DeepSeekError(f"Failed calling {path}: {last_err}")
+
+    async def warmup(self) -> None:
+        session = await self._get_session()
+        await self.pow_solver.ensure_wasm(session)
+
+    async def verify_auth(self) -> Dict[str, Any]:
+        """Verify USER_TOKEN + COOKIES via /api/v0/users/current."""
+        session = await self._get_session()
+        resp = await session.get(
+            f"{DEEPSEEK_API_BASE}/users/current",
+            headers=self._base_headers(),
+            timeout=20,
+        )
+        self._absorb_set_cookies(resp)
+        self._check_http_errors(resp.status_code, resp.text)
+        data = resp.json()
+        biz = (data.get("data") or {}).get("biz_data") or data.get("data") or {}
+        if data.get("code") not in (0, None):
+            raise DeepSeekError(data.get("msg", "Auth check failed"), code=data.get("code"), auth_expired=True)
+        return {
+            "ok": True,
+            "email": biz.get("email") or biz.get("mobile_number") or "Verified Account",
+            "id_prefix": str(biz.get("id", ""))[:8],
+            "impersonate": self._impersonate,
+            "pow_engine": self._last_pow_engine,
+            "last_pow_ms": self._last_pow_ms,
+            "requests_served": self._req_count,
+        }
+
+    async def create_session(self) -> str:
+        """Creates a new DeepSeek web chat session and returns chat_session_id."""
+        data = await self._post_json("/chat_session/create", {"character_id": None})
+        biz = (data.get("data") or {}).get("biz_data") or data.get("data") or {}
+        session_id = biz.get("id") or biz.get("chat_session_id")
+        if not session_id:
+            raise DeepSeekError(f"Could not extract chat_session_id from response: {data}")
+        return str(session_id)
+
+    async def delete_session(self, chat_session_id: str) -> None:
+        try:
+            await self._post_json("/chat_session/delete", {"chat_session_id": chat_session_id}, retries=0)
+        except Exception as exc:
+            logger.debug("Ignoring delete_session error: %s", exc)
+
+    async def stop_stream(self, chat_session_id: str, message_id: Optional[int] = None) -> None:
+        try:
+            payload: Dict[str, Any] = {"chat_session_id": chat_session_id}
+            if message_id is not None:
+                payload["message_id"] = message_id
+            await self._post_json("/chat/stop_stream", payload, retries=0)
+        except Exception as exc:
+            logger.debug("Ignoring stop_stream error: %s", exc)
+
+    async def _build_pow_header(self, target_path: str) -> str:
+        data = await self._post_json("/chat/create_pow_challenge", {"target_path": target_path})
+        biz = (data.get("data") or {}).get("biz_data") or data.get("data") or {}
+        challenge_obj = biz.get("challenge") or biz
+        if not isinstance(challenge_obj, dict) or "challenge" not in challenge_obj:
+            raise DeepSeekError(f"Unexpected PoW challenge payload: {data}")
+
+        session = await self._get_session()
+        t0 = time.perf_counter()
+        answer, engine = await self.pow_solver.solve(session, challenge_obj)
+        self._last_pow_ms = int((time.perf_counter() - t0) * 1000)
+        self._last_pow_engine = engine
+        logger.info("Solved DeepSeek PoW (%s) in %dms -> answer=%d", engine, self._last_pow_ms, answer)
+
+        pow_resp = {
+            "algorithm": challenge_obj["algorithm"],
+            "challenge": challenge_obj["challenge"],
+            "salt": challenge_obj["salt"],
+            "answer": int(answer),
+            "signature": challenge_obj["signature"],
+            "target_path": challenge_obj.get("target_path", target_path),
+        }
+        return base64.b64encode(json.dumps(pow_resp, separators=(",", ":")).encode("utf-8")).decode("ascii")
+
+    async def upload_file(self, filename: str, file_bytes: bytes, mime_type: str = "application/octet-stream") -> str:
+        """Uploads a file/image to DeepSeek and polls until parsed; returns file_id."""
+        target_path = "/api/v0/file/upload_file"
+        pow_header = await self._build_pow_header(target_path)
+        session = await self._get_session()
+
+        headers = self._base_headers(
+            {
+                "x-ds-pow-response": pow_header,
+                "x-file-size": str(len(file_bytes)),
+            }
+        )
+        # curl_cffi multipart upload
+        from curl_cffi import CurlMime
+
+        mp = CurlMime()
+        mp.addpart(name="file", filename=filename, content_type=mime_type, data=file_bytes)
+        try:
+            resp = await session.post(f"{DEEPSEEK_API_BASE}/file/upload_file", headers=headers, multipart=mp, timeout=60)
+        finally:
+            mp.close()
+
+        self._absorb_set_cookies(resp)
+        self._check_http_errors(resp.status_code, resp.text)
+        data = resp.json()
+        biz = (data.get("data") or {}).get("biz_data") or data.get("data") or {}
+        file_id = biz.get("id")
+        if not file_id:
+            raise DeepSeekError(f"File upload failed: {data.get('msg', data)}")
+
+        # Poll file parsing status up to 25 seconds
+        for _ in range(15):
+            status_resp = await session.get(
+                f"{DEEPSEEK_API_BASE}/file/fetch_files",
+                params={"file_ids": str(file_id)},
+                headers=self._base_headers(),
+                timeout=20,
+            )
+            if status_resp.status_code == 200:
+                sdata = status_resp.json()
+                files_list = ((sdata.get("data") or {}).get("biz_data") or {}).get("files") or []
+                if files_list:
+                    st = str(files_list[0].get("status", "")).upper()
+                    if st in ("SUCCESS", "PARSED", "DONE"):
+                        return str(file_id)
+                    if st in ("FAILED", "ERROR"):
+                        raise DeepSeekError(f"DeepSeek could not parse file '{filename}' (status={st}).")
+            await asyncio.sleep(1.5)
+        return str(file_id)
+
+    async def stream_chat(
+        self,
+        prompt: str,
+        chat_session_id: str,
+        parent_message_id: Optional[int] = None,
+        thinking_enabled: bool = True,
+        search_enabled: bool = False,
+        ref_file_ids: Optional[List[str]] = None,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> AsyncGenerator[StreamDelta, None]:
+        """Streams DeepSeek completion tokens via SSE with full THINK/RESPONSE/SEARCH parsing."""
+        if not self.user_token:
+            raise DeepSeekError("USER_TOKEN is empty. Set USER_TOKEN in Render ENV or /settoken.", auth_expired=True)
+
+        target_path = "/api/v0/chat/completion"
+        pow_header = await self._build_pow_header(target_path)
+        self._req_count += 1
+
+        payload: Dict[str, Any] = {
+            "chat_session_id": chat_session_id,
+            "parent_message_id": parent_message_id,
+            "prompt": prompt,
+            "ref_file_ids": ref_file_ids or [],
+            "thinking_enabled": bool(thinking_enabled),
+            "search_enabled": bool(search_enabled),
+            "preempt": False,
+        }
+
+        headers = self._base_headers(
+            {
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "x-ds-pow-response": pow_header,
+            }
+        )
+
+        session = await self._get_session()
+        resp = await session.post(
+            f"{DEEPSEEK_API_BASE}/chat/completion",
+            headers=headers,
+            json=payload,
+            stream=True,
+            timeout=180,
+        )
+        try:
+            self._absorb_set_cookies(resp)
+            if resp.status_code != 200:
+                body_bytes = await resp.acontent()
+                self._check_http_errors(resp.status_code, body_bytes.decode("utf-8", errors="ignore"))
+                raise DeepSeekError(f"Completion HTTP {resp.status_code}: {body_bytes[:300]!r}", code=resp.status_code)
+
+            active_fragment_type = "RESPONSE"
+            current_msg_id: Optional[int] = None
+            buffer = ""
+
+            async for chunk in resp.aiter_content():
+                if cancel_event and cancel_event.is_set():
+                    await self.stop_stream(chat_session_id, current_msg_id)
+                    yield StreamDelta(kind="done", message_id=current_msg_id)
+                    return
+
+                if not chunk:
+                    continue
+                buffer += chunk.decode("utf-8", errors="replace")
+                while "\n" in buffer:
+                    line, buffer = buffer.split("\n", 1)
+                    line = line.strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if line.startswith("event:"):
+                        ev = line[6:].strip()
+                        if ev == "close":
+                            yield StreamDelta(kind="done", message_id=current_msg_id)
+                            return
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+
+                    raw_data = line[5:].strip()
+                    if not raw_data or raw_data == "[DONE]":
+                        continue
+                    try:
+                        evt = json.loads(raw_data)
+                    except json.JSONDecodeError:
+                        continue
+
+                    # Track response message_id for multi-turn parent chaining
+                    if "response_message_id" in evt:
+                        current_msg_id = evt["response_message_id"]
+                        yield StreamDelta(kind="meta", message_id=current_msg_id)
+
+                    # Extract updates across both single-op and BATCH SSE formats
+                    ops = self._extract_ops(evt)
+                    for path_str, op_str, val in ops:
+                        if path_str == "response" and isinstance(val, dict):
+                            if val.get("message_id") is not None:
+                                current_msg_id = int(val["message_id"])
+                                yield StreamDelta(kind="meta", message_id=current_msg_id)
+                            for frag in val.get("fragments") or []:
+                                ftype = str(frag.get("type", "")).upper()
+                                if ftype:
+                                    active_fragment_type = ftype
+                                content = frag.get("content") or ""
+                                if content:
+                                    kind = "thinking" if ftype == "THINK" else "content"
+                                    yield StreamDelta(kind=kind, text=str(content))
+                                if frag.get("results"):
+                                    yield StreamDelta(kind="search", search_results=self._clean_search(frag["results"]))
+
+                        elif path_str == "response/fragments" and isinstance(val, list):
+                            for frag in val:
+                                if not isinstance(frag, dict):
+                                    continue
+                                ftype = str(frag.get("type", "")).upper()
+                                if ftype:
+                                    active_fragment_type = ftype
+                                content = frag.get("content") or ""
+                                if content:
+                                    kind = "thinking" if ftype == "THINK" else "content"
+                                    yield StreamDelta(kind=kind, text=str(content))
+                                if frag.get("results"):
+                                    yield StreamDelta(kind="search", search_results=self._clean_search(frag["results"]))
+
+                        elif path_str.endswith("/content") and isinstance(val, str):
+                            if "thinking_content" in path_str or active_fragment_type == "THINK":
+                                yield StreamDelta(kind="thinking", text=val)
+                            else:
+                                yield StreamDelta(kind="content", text=val)
+
+                        elif path_str == "response/thinking_content" and isinstance(val, str):
+                            yield StreamDelta(kind="thinking", text=val)
+
+                        elif path_str == "response/content" and isinstance(val, str):
+                            yield StreamDelta(kind="content", text=val)
+
+                        elif path_str.endswith("/results") and isinstance(val, list):
+                            yield StreamDelta(kind="search", search_results=self._clean_search(val))
+
+                        elif path_str == "response/status" and str(val).upper() == "FINISHED":
+                            yield StreamDelta(kind="done", message_id=current_msg_id)
+                            return
+
+                        elif path_str == "" and isinstance(val, str):
+                            # Bare delta shorthand: {"v": "token"}
+                            kind = "thinking" if active_fragment_type == "THINK" else "content"
+                            yield StreamDelta(kind=kind, text=val)
+
+                    # Legacy OpenAI-like choices fallback
+                    if "choices" in evt and isinstance(evt["choices"], list):
+                        for ch in evt["choices"]:
+                            delta = ch.get("delta") or {}
+                            if delta.get("reasoning_content"):
+                                yield StreamDelta(kind="thinking", text=str(delta["reasoning_content"]))
+                            if delta.get("content"):
+                                yield StreamDelta(kind="content", text=str(delta["content"]))
+
+            yield StreamDelta(kind="done", message_id=current_msg_id)
+        finally:
+            await resp.aclose()
+
+    @staticmethod
+    def _extract_ops(evt: Dict[str, Any]) -> List[Tuple[str, str, Any]]:
+        if not isinstance(evt, dict):
+            return []
+        v = evt.get("v")
+        p = evt.get("p")
+        o = evt.get("o", "")
+        if o == "BATCH" and isinstance(v, list):
+            out: List[Tuple[str, str, Any]] = []
+            for item in v:
+                if isinstance(item, dict):
+                    out.append((str(item.get("p", "")), str(item.get("o", "")), item.get("v")))
+            return out
+        if p is not None or "v" in evt:
+            if isinstance(v, dict) and "response" in v and p is None:
+                return [("response", "SET", v["response"])]
+            return [(str(p or ""), str(o or ""), v)]
+        return []
+
+    @staticmethod
+    def _clean_search(results: List[Any]) -> List[Dict[str, str]]:
+        cleaned: List[Dict[str, str]] = []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            title = str(item.get("title") or item.get("site_name") or url).strip()
+            if url:
+                cleaned.append({"title": title[:80], "url": url})
+        return cleaned
