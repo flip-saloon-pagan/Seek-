@@ -260,7 +260,6 @@ class DeepSeekBotController:
             text=text,
             parse_mode=ParseMode.HTML,
             link_preview_options=NO_PREVIEW,
-            disable_web_page_preview=True,
         )
 
     # ---- Commands ----
@@ -933,3 +932,12 @@ def register_handlers(app: Application, ctrl: DeepSeekBotController) -> None:
     app.add_handler(CommandHandler("export_db", ctrl.cmd_export_db))
     app.add_handler(CallbackQueryHandler(ctrl.on_callback))
     app.add_handler(MessageHandler((filters.TEXT | filters.Document.ALL | filters.PHOTO) & ~filters.COMMAND, ctrl.on_message))
+
+    async def _on_error(update, context):
+        logger.exception("Telegram handler error: %s", context.error)
+        try:
+            await ctrl.db.add_log("SYSTEM", "ERROR", f"Telegram error: {context.error}")
+        except Exception:
+            pass
+
+    app.add_error_handler(_on_error)
