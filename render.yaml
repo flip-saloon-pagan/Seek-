@@ -1,23 +1,21 @@
 services:
   - type: web
-    name: deepseek-qwen-telegram-bot
+    name: deepseek-enterprise
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
-      - key: PYTHON_VERSION
-        value: "3.11.11"
-      - key: BOT_TOKEN
+      - key: DB
+        sync: false
+      - key: ORIGIN
+        sync: false
+      - key: MASTER_KEY
+        sync: false
+      - key: API_TOKEN
+        sync: false
+      - key: TG_BOT_TOKEN
         sync: false
       - key: TG_ID
-        sync: false
-      - key: USER_TOKEN
-        sync: false
-      - key: COOKIES
-        sync: false
-      - key: QWEN_USER_TOKEN
-        sync: false
-      - key: QWEN_COOKIES
         sync: false
