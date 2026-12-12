@@ -30,7 +30,8 @@ SHARED_HEAD_CSS_JS = """
 <meta name="theme-color" id="metaThemeColor" content="#0b1120"/>
 <script>
 (function(){
-  var t = localStorage.getItem('ds_theme') || (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+  var t = 'dark';
+  try { t = localStorage.getItem('ds_theme') || (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'); } catch(e) {}
   document.documentElement.setAttribute('data-theme', t);
   var m = document.getElementById('metaThemeColor');
   if (m) m.setAttribute('content', t === 'light' ? '#f8fafc' : '#0b1120');
@@ -127,24 +128,28 @@ function toggleThemeCircular(btn) {
   var next = cur === 'dark' ? 'light' : 'dark';
   var apply = function() {
     document.documentElement.setAttribute('data-theme', next);
-    localStorage.setItem('ds_theme', next);
+    try { localStorage.setItem('ds_theme', next); } catch(e) {}
     var m = document.getElementById('metaThemeColor');
     if (m) m.setAttribute('content', next === 'light' ? '#f8fafc' : '#0b1120');
   };
-  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) { apply(); return; }
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) { apply(); return; }
   var rect = btn.getBoundingClientRect();
   var x = rect.left + rect.width / 2;
   var y = rect.top + rect.height / 2;
   var r = Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y));
-  if (document.startViewTransition) {
-    var vt = document.startViewTransition(apply);
-    vt.ready.then(function(){
-      document.documentElement.animate(
-        { clipPath: ['circle(0px at '+x+'px '+y+'px)', 'circle('+r+'px at '+x+'px '+y+'px)'] },
-        { duration: 420, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', pseudoElement: '::view-transition-new(root)' }
-      );
-    });
-  } else {
+  if (typeof document.startViewTransition === 'function') {
+    try {
+      var vt = document.startViewTransition(apply);
+      vt.ready.then(function(){
+        document.documentElement.animate(
+          { clipPath: ['circle(0px at '+x+'px '+y+'px)', 'circle('+r+'px at '+x+'px '+y+'px)'] },
+          { duration: 420, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', pseudoElement: '::view-transition-new(root)' }
+        );
+      }).catch(function(){});
+      return;
+    } catch(e) { apply(); return; }
+  }
+  {
     var ov = document.createElement('div');
     ov.style.cssText = 'position:fixed;inset:0;z-index:99999;pointer-events:none;background:'+(next==='light'?'#f8fafc':'#0b1120')+';clip-path:circle(0px at '+x+'px '+y+'px);-webkit-clip-path:circle(0px at '+x+'px '+y+'px);transition:clip-path .38s ease,-webkit-clip-path .38s ease;';
     document.body.appendChild(ov);
@@ -156,6 +161,7 @@ function toggleThemeCircular(btn) {
   }
 }
 function escHtml(s){ return String(s||'').replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+window.onerror = function(msg){ showToast('JS Error: ' + msg, true); };
 </script>
 """
 
@@ -183,6 +189,7 @@ def render_admin_panel_html(token: str, origin: str, logo_url: str, expires_in_s
       </div>
     </div>
     <div class="top-actions">
+      <span class="badge ok" id="jsReadyBadge">v2.1 • JS...</span>
       <span class="badge ok" id="ttlBadge">⏱ {max(1, expires_in_sec // 60)}m left</span>
       <button class="btn sm" onclick="toggleThemeCircular(this)">🌓 Theme</button>
       <button class="btn sm danger" onclick="revokePanel()">🔒 Lock & Revoke</button>
@@ -377,7 +384,7 @@ let autoLogTimer = null;
 let searchTimer = null;
 
 async function api(path, opts) {
-  const res = await fetch(API_BASE + path, Object.assign({headers: {"Content-Type": "application/json"}, opts || {}));
+  const res = await fetch(API_BASE + path, Object.assign({headers: {"Content-Type": "application/json"}}, opts || {}));
   const txt = await res.text();
   let data = {};
   try { data = JSON.parse(txt); } catch(_) { data = {error: txt}; }
@@ -697,6 +704,7 @@ async function revokePanel() {
   document.body.innerHTML = '<div style="padding:40px;text-align:center;font-family:sans-serif;">🔒 Panel link revoked. Run /admin in Telegram for a new 60m link.</div>';
 }
 
+var jb = document.getElementById('jsReadyBadge'); if (jb) jb.textContent = 'v2.1 • Ready';
 loadAccounts();
 </script>
 </body>
@@ -737,7 +745,7 @@ def render_api_docs_html(origin: str, logo_url: str, expires_in_sec: int) -> str
     <h2>Native Advanced DeepSeek Endpoints (/api/v1/*)</h2>
     <div class="copy-box"><code>POST {o}/api/v1/chat</code><button class="btn sm" onclick="copyText('{o}/api/v1/chat', this)">Copy</button></div>
     <div class="copy-box"><code>POST {o}/api/v1/sessions</code><button class="btn sm" onclick="copyText('{o}/api/v1/sessions', this)">Copy</button></div>
-    <div class="copy-box"><code>DELETE {o}/api/v1/sessions/{{session_id}</code><button class="btn sm" onclick="copyText('{o}/api/v1/sessions/', this)">Copy</button></div>
+    <div class="copy-box"><code>DELETE {o}/api/v1/sessions/{session_id}</code><button class="btn sm" onclick="copyText('{o}/api/v1/sessions/', this)">Copy</button></div>
     <div class="copy-box"><code>POST {o}/api/v1/stop</code><button class="btn sm" onclick="copyText('{o}/api/v1/stop', this)">Copy</button></div>
     <div class="copy-box"><code>POST {o}/api/v1/files/upload</code><button class="btn sm" onclick="copyText('{o}/api/v1/files/upload', this)">Copy</button></div>
     <div class="copy-box"><code>GET {o}/api/v1/pool/status</code><button class="btn sm" onclick="copyText('{o}/api/v1/pool/status', this)">Copy</button></div>

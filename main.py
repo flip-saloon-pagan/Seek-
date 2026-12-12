@@ -76,7 +76,7 @@ ptb_app: Optional[Application] = None
 bot_ctrl: Optional[DeepSeekBotController] = None
 polling_task: Optional[asyncio.Task] = None
 
-ROBOTS_HEADERS = {"X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet"}
+ROBOTS_HEADERS = {"X-Robots-Tag": "noindex, nofollow, noarchive, nosnippet", "Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"}
 
 
 def _zero_404() -> Response:
